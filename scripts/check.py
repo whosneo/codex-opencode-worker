@@ -18,8 +18,8 @@ def rpc(method, params, id):
         file=p.stdin,
         flush=True,
     )
-    for l in p.stdout:
-        x = json.loads(l)
+    for line in p.stdout:
+        x = json.loads(line)
         if x.get("id") == id:
             if "error" in x:
                 raise RuntimeError(x["error"])
@@ -50,7 +50,17 @@ try:
     )
     assert any(
         x["name"] == "opencode-worker"
-        and set(x["tools"]) == {"models", "delegate", "result", "usage", "cancel"}
+        and set(x["tools"])
+        == {
+            "models",
+            "delegate",
+            "result",
+            "usage",
+            "cancel",
+            "review",
+            "hosts",
+            "parallel",
+        }
         for x in r["data"]
     )
     assert any(

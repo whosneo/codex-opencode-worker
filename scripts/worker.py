@@ -12,6 +12,7 @@ import time
 import uuid
 from pathlib import Path
 
+import control
 from lifecycle import execute
 from policy import route, usage
 from summary import summarize
@@ -32,7 +33,7 @@ STR = {"type": "string"}
 TOOLS = [
     (
         "delegate",
-        "Start a local OpenCode Go task. Return job ID. Use only for authorized project work. Optional session resumes prior work.",
+        "Start an OpenCode Go task on the chosen host. Return job ID. Use only for authorized project work. Optional session resumes prior work.",
         {
             "cwd": STR,
             "task": STR,
@@ -65,6 +66,52 @@ TOOLS = [
     ),
     ("models", "List visible allowed Go models.", {}, []),
 ]
+
+
+TOOLS[0][2].update(
+    isolate={"type": "boolean", "description": "Use a detached worktree at clean HEAD"},
+    backend={"enum": ["cli", "sdk"], "type": "string"},
+)
+TOOLS.append(
+    (
+        "review",
+        "Read an isolated job diff. Only apply after explicit review by providing apply_sha256.",
+        {"id": STR, "offset": {"type": "integer", "minimum": 0}, "apply_sha256": STR},
+        ["id"],
+    )
+)
+for _, _, props, _ in TOOLS:
+    props["host"] = {
+        "type": "string",
+        "description": "local (default) or an allowed SSH alias from hosts",
+    }
+TOOLS.extend(
+    [
+        ("hosts", "List local and allowed SSH targets.", {}, []),
+        (
+            "parallel",
+            "Submit up to four isolated Git tasks on selected hosts. Returns job handles.",
+            {
+                "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            k: v
+                            for k, v in TOOLS[0][2].items()
+                            if k not in ("session", "retry", "isolate")
+                        },
+                        "required": ["cwd", "task"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            ["tasks"],
+        ),
+    ]
+)
 
 
 def job_dir(job):
@@ -104,6 +151,12 @@ def run(folder):
 
 
 def call(name, a):
+    return control.rpc(name, a, local_call)
+
+
+def local_call(name, a):
+    if name == "review":
+        return control.review(job_dir(a["id"]), a)
     if name == "usage":
         return usage(ROOT, a.get("day"), a.get("cwd"))
     if name == "models":
@@ -119,6 +172,9 @@ def call(name, a):
         requested = a.get("model", "auto")
         choice = route(a["task"], requested)
         failures = 0
+        extra = {}
+        if a.get("isolate") and ("retry" in a or "session" in a):
+            raise ValueError("New worktree requires a fresh session")
         if "retry" in a:
             if "session" in a:
                 raise ValueError("Use either retry or session")
@@ -131,6 +187,10 @@ def call(name, a):
                 "interrupted",
             ):
                 raise ValueError("Retry requires a failed job in this project")
+            if "worktree" in meta:
+                raise ValueError(
+                    "Inspect isolated changes and start a fresh isolated job"
+                )
             failures = meta.get("failures", 0) + 1
             if requested == "auto" and (failures >= 2 or meta["model"] == "pro"):
                 choice = "pro"
@@ -145,11 +205,20 @@ def call(name, a):
         if not a["task"].strip() or a["task"].lstrip().startswith("-"):
             raise ValueError("Invalid prompt")
         args.append(a["task"])
+        backend = a.get("backend", "cli")
+        if backend == "sdk":
+            args = control.sdk_args(model, a)
+        elif backend != "cli":
+            raise ValueError("Invalid backend")
         folder = ROOT / uuid.uuid4().hex
         folder.mkdir(parents=True)
+        if a.get("isolate"):
+            extra = control.checkout(folder, cwd)
         (folder / "meta").write_text(
             json.dumps(
                 {
+                    **extra,
+                    "backend": backend,
                     "started": time.time(),
                     "cwd": str(cwd),
                     "model": choice,
@@ -159,7 +228,7 @@ def call(name, a):
         )
         p = subprocess.Popen(
             [sys.executable, "-B", str(Path(__file__).resolve()), str(folder)],
-            cwd=cwd,
+            cwd=extra.get("worktree", cwd),
             start_new_session=True,
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
@@ -168,7 +237,7 @@ def call(name, a):
         threading.Thread(target=p.wait, daemon=True).start()
         with p.stdin:
             p.stdin.write(json.dumps(args).encode())
-        return {"id": folder.name, "model": model}
+        return {"id": folder.name, "model": model, "backend": backend, **extra}
     if name not in ("result", "cancel"):
         raise ValueError("Unknown tool")
     folder = job_dir(a["id"])
@@ -200,7 +269,7 @@ def serve():
                 res = {
                     "protocolVersion": p["protocolVersion"],
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "opencode-worker", "version": "0.3.0"},
+                    "serverInfo": {"name": "opencode-worker", "version": "0.4.0"},
                 }
             elif method == "tools/list":
                 res = {
@@ -236,7 +305,11 @@ def serve():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 2:
+    if len(sys.argv) == 1 or sys.argv[1:] == ["--rpc"]:
+        control.configure()
+    if sys.argv[1:] == ["--rpc"]:
+        control.single(local_call)
+    elif len(sys.argv) == 2:
         run(Path(sys.argv[1]))
     else:
         serve()

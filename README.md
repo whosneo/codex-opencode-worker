@@ -36,3 +36,14 @@ python3 -B scripts/check.py
 每个真实目录同时允许一项工作，冲突返回 busy。单次 CLI 限时 30 分钟。工作目录不提供安全隔离。只委派获准交给 Go 的内容。主模型限制在 opencode-go/deepseek-v4.1-flash 和 opencode-go/deepseek-v4-pro。服务商超额扣费和 OpenCode 内部行为仍受各自配置控制。
 
 任务文件保存在 ~/.local/state/opencode-worker-v2/ 下。events 可能包含代码和命令结果，默认保留，清理会影响统计。取消或超时后核实实际修改再继续。卸载时运行 `codex mcp remove opencode-worker` 并移除安装脚本创建的技能链接。
+
+## 0.4 版的隔离、调度和 SDK
+
+默认使用本机 CLI。可选的 SDK 后端使用 Node.js 22+ 和锁定版本的官方 `@opencode/client`。在仓库根目录运行 `npm ci --ignore-scripts`，确保 OpenCode 共享服务已启动，委派时传 `backend: "sdk"`。SDK 不可用时返回错误，不自动换渠道。用 `python3 -B scripts/smoke.py --live --sdk` 验证。CLI 仍只需要 Python 标准库。
+
+主机配置位于各自的 `~/.config/opencode-worker/settings.json`。例如调度端可以写入 `{"hosts":"build-a,build-b"}`，执行端可设置 `node` 为 Node 可执行文件绝对路径。环境变量 OPENCODE_WORKER_HOSTS、OPENCODE_WORKER_NODE 优先。重开 MCP 服务使配置生效。远端需要已信任、免交互的 SSH 连接和同版本项目，默认不允许远程调度。
+
+1. 调用 `hosts` 查看目标。在 `models`、`delegate`、`result`、`cancel`、`usage` 和 `review` 中使用同一个 host。路径、状态、凭据、补丁及用量都属于目标主机。SSH 异常后先核实是否已启动，避免重复委派。
+2. 单任务传 `isolate: true`，或用 `parallel` 传入一至四项 tasks。每项提供 cwd 和 task，可选 host、model 和 backend。并行提交按输入顺序返回句柄或错误，强制隔离，不接受 session 和 retry。每个 Git 根目录需要已有提交且受跟踪文件干净。基于 HEAD 创建独立工作树，原目录未跟踪文件不会复制。隔离工作树不是权限沙箱。
+3. 对每个句柄轮询 result。完成后用 `review` 传 id 查看变更，按 next 继续传 offset（字节）。摘要可能涉及源代码。核对所有变化和测试结果后，才可在同一主机显式传入 apply_sha256 应用该补丁。若补丁已变、原 HEAD 不符或原目录受跟踪文件有改动，将拒绝应用。此操作不提交。多份补丁需分别审查和处理冲突，可在返回的工作树中自行整合。
+4. 隔离任务保留工作树，位于 `~/.codex/worktrees/<任务ID>/<项目名>`。失败后直接检查工作树，需要继续时可对该路径发起普通任务。完成审查并妥善保存修改后用 git worktree remove 清理，避免强制删除。任务记录不会因此删除。

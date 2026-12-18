@@ -1,0 +1,105 @@
+"""Host dispatch and isolated change review."""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import batch
+import isolate
+import remote
+
+
+def configure():
+    path = Path.home() / ".config/opencode-worker/settings.json"
+    if path.is_file():
+        config = json.loads(path.read_text())
+        for key in ("hosts", "node"):
+            if key in config:
+                os.environ.setdefault("OPENCODE_WORKER_" + key.upper(), config[key])
+
+
+def rpc(name, args, local):
+    args = dict(args)
+    host = args.pop("host", "local")
+    if name == "hosts":
+        return ["local", *remote.hosts()]
+    if name == "parallel":
+        return batch.dispatch(args["tasks"], lambda item: rpc("delegate", item, local))
+    if host != "local":
+        data = remote.forward(host, name, args)
+    else:
+        data = local(name, args)
+    if name == "delegate":
+        data["host"] = host
+    return data
+
+
+def single(local):
+    import sys
+
+    try:
+        request = json.load(sys.stdin)
+        if "host" in request["args"] or request["name"] in ("parallel", "hosts"):
+            raise ValueError("Nested forwarding disabled")
+        response = {"data": local(request["name"], request["args"])}
+    except Exception as exc:  # noqa: BLE001
+        response = {"error": str(exc)[:240]}
+    print(json.dumps(response))
+
+
+def sdk_args(model, args):
+    node = os.environ.get("OPENCODE_WORKER_NODE") or shutil.which("node")
+    script = Path(__file__).resolve().with_name("sdk.mjs")
+    if (
+        not node
+        or not (script.parent.parent / "node_modules/@opencode/client").is_dir()
+    ):
+        raise ValueError(
+            "SDK unavailable: install Node and run npm ci --ignore-scripts"
+        )
+    return [node, str(script), model, args.get("session", ""), args["task"]]
+
+
+def checkout(folder, cwd):
+    path = Path.home() / ".codex" / "worktrees" / folder.name / cwd.name
+    path.parent.mkdir(parents=True, exist_ok=False)
+    base = isolate.create(cwd, path)
+    return {"worktree": str(path), "base": base}
+
+
+def review(folder, args):
+    meta = json.loads((folder / "meta").read_text())
+    if "worktree" not in meta or not (folder / "result").is_file():
+        raise ValueError("Requires a finished isolated job")
+    path = Path(meta["worktree"])
+    base = meta["base"]
+    patch = isolate.diff(path, base)
+    digest = hashlib.sha256(patch).hexdigest()
+    info = {"base": base, "worktree": str(path), "sha256": digest, "bytes": len(patch)}
+    if "apply_sha256" not in args:
+        offset = args.get("offset", 0)
+        if not isinstance(offset, int) or offset < 0:
+            raise ValueError("Invalid offset")
+        info["diff"] = patch[offset : offset + 4000].decode(errors="replace")
+        if offset + 4000 < len(patch):
+            info["next"] = offset + 4000
+        return info
+    if args["apply_sha256"] != digest or not patch:
+        raise ValueError("Patch empty or changed; review again")
+    repo = meta["cwd"]
+
+    def git(*cmd, data=None):
+        return subprocess.run(
+            ["git", "-C", repo, *cmd], input=data, check=True, capture_output=True
+        ).stdout
+
+    if git("rev-parse", "HEAD").decode().strip() != base or git(
+        "status", "--porcelain", "--untracked-files=no"
+    ):
+        raise ValueError("Original HEAD changed or tracked changes present")
+    git("apply", "--check", "-", data=patch)
+    git("apply", "-", data=patch)
+    return dict(info, applied=True)

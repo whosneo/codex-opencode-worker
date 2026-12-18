@@ -30,7 +30,13 @@ def call(name, **args):
 
 
 def job(task, **kw):
-    j = call("delegate", cwd=d, task=task, **kw)
+    j = call(
+        "delegate",
+        backend="sdk" if "--sdk" in sys.argv else "cli",
+        cwd=d,
+        task=task,
+        **kw,
+    )
     print(j, flush=True)
     for _ in range(6):
         r = call("result", id=j["id"], wait=25)
@@ -42,7 +48,7 @@ def job(task, **kw):
 
 
 rpc("initialize", protocolVersion="2025-06-18")
-assert len(rpc("tools/list")["tools"]) == 5
+assert len(rpc("tools/list")["tools"]) == 8
 assert set(call("models")) == {"flash", "pro"}
 if "--live" in sys.argv:
     with tempfile.TemporaryDirectory() as d:

@@ -25,3 +25,11 @@ python3 -B scripts/check.py
 ## 提交与交付
 
 提交格式为 `类型(范围): 中文摘要`，例如 `feat(worker): 增加任务取消接口`。保持上游许可和归属。发布前检查目标远端和提交范围。部署时核对目标现有版本、保留回滚副本并逐机验证。仓库不保存 SSH 别名、绝对私有路径和访问令牌。
+
+## 第三阶段模块
+
+- Python 核心保持标准库兼容。可选的 scripts/sdk.mjs 通过官方 Promise 客户端连接本地共享服务，版本由 package-lock.json 固定。禁止把认证头、会话原文或服务注册文件输出到日志。调整 SDK 时独立验证 CLI 和 SDK 路径。
+- control.py 连接批量提交、SSH 和变更审查。remote.py 使用白名单与固定 SSH 命令，任务经 stdin JSON 传递。禁止远端递归转发。batch.py 只并发提交，不能等待整批模型完成才返回。
+- isolate.py 以 HEAD 创建 detached 工作树。测试 Git 行为只用临时仓库。保持审查和应用分离，应用前重新计算摘要。不得自动提交、合并或强制清理用户工作树。
+
+SDK 离线测试使用 `node --test scripts/test_sdk.mjs`。实测切换模型或续接前应确认目标目录和服务返回的 providerID、模型 ID 一致。
