@@ -1,13 +1,13 @@
 {
   "name": "opencode-worker",
-  "version": "0.1.3",
+  "version": "0.3.0",
   "description": "Use OpenCode as Codex's persistent implementation executor with guarded runs and post-run gap checks.",
   "author": {
     "name": "Cristian",
     "url": "https://opencode.ai/"
   },
-  "homepage": "https://opencode.ai/",
-  "repository": "https://github.com/ccycv/codex-opencode-worker",
+  "homepage": "https://github.com/whosneo/codex-opencode-worker",
+  "repository": "https://github.com/whosneo/codex-opencode-worker",
   "license": "MIT",
   "keywords": [
     "opencode",
@@ -21,7 +21,7 @@
   "interface": {
     "displayName": "OpenCode Worker",
     "shortDescription": "Delegate implementation tasks to OpenCode and verify the result.",
-    "longDescription": "Use OpenCode Worker when Codex should plan/review while OpenCode executes implementation-sized coding tasks. The plugin launches, monitors, and waits for non-interactive OpenCode runs, prevents overlapping jobs, exposes no interrupt or kill command, and reinforces a post-run run-summary/logs/changed-files/gap-check loop.",
+    "longDescription": "Delegate project work to OpenCode Go, resume sessions, request cancellation and inspect compact results and token counts.",
     "developerName": "Cristian",
     "category": "Coding",
     "capabilities": [
@@ -29,17 +29,12 @@
       "Read",
       "Write"
     ],
-    "websiteURL": "https://opencode.ai/",
+    "websiteURL": "https://github.com/whosneo/codex-opencode-worker",
     "privacyPolicyURL": "https://opencode.ai/",
     "termsOfServiceURL": "https://opencode.ai/",
     "defaultPrompt": [
       "Plan this change, then delegate the implementation to OpenCode.",
-      "Use OpenCode as the default executor for this project's implementation tasks.",
-      "Check whether OpenCode is running and wait for it.",
-      "Create an OpenCode delegation prompt with acceptance criteria and verification commands.",
-      "Summarize the last OpenCode run and identify verification gaps.",
-      "Show OpenCode token usage for the last delegated run.",
-      "Show the latest OpenCode worker logs."
+      "Use OpenCode as the default executor for this project's implementation tasks."
     ],
     "brandColor": "#111827",
     "screenshots": []

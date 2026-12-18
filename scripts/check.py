@@ -50,7 +50,7 @@ try:
     )
     assert any(
         x["name"] == "opencode-worker"
-        and set(x["tools"]) == {"models", "delegate", "result"}
+        and set(x["tools"]) == {"models", "delegate", "result", "usage", "cancel"}
         for x in r["data"]
     )
     assert any(

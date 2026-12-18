@@ -7,15 +7,18 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
 
+from lifecycle import execute
+from policy import route, usage
 from summary import summarize
 
 os.umask(0o077)
 ROOT = Path.home() / ".local/state/opencode-worker-v2"
-ROOT.mkdir(parents=True, exist_ok=True)
+
 BIN = (
     "/Applications/OpenCode.app/Contents/Resources/opencode-cli"
     if sys.platform == "darwin"
@@ -33,8 +36,12 @@ TOOLS = [
         {
             "cwd": STR,
             "task": STR,
-            "model": {"type": "string", "enum": list(MODELS)},
+            "model": {"type": "string", "enum": ["auto", *MODELS]},
             "session": STR,
+            "retry": {
+                "type": "string",
+                "description": "Previous failed job ID in this directory. Send a fresh corrective task after inspecting changes. Two failures promote auto to Pro.",
+            },
         },
         ["cwd", "task"],
     ),
@@ -44,12 +51,33 @@ TOOLS = [
         {"id": STR, "wait": {"type": "integer", "minimum": 0, "maximum": 25}},
         ["id"],
     ),
+    (
+        "cancel",
+        "Request cancellation of a running job. Check result and any partial edits.",
+        {"id": STR},
+        ["id"],
+    ),
+    (
+        "usage",
+        "Token totals by model on this host. Optional local day YYYY-MM-DD and absolute cwd.",
+        {"day": STR, "cwd": STR},
+        [],
+    ),
     ("models", "List visible allowed Go models.", {}, []),
 ]
 
 
+def job_dir(job):
+    if not re.fullmatch("[0-9a-f]{32}", job):
+        raise ValueError("Invalid job ID")
+    folder = ROOT / job
+    if not folder.is_dir() or folder.is_symlink():
+        raise ValueError("Unknown job")
+    return folder
+
+
 def run(folder):
-    with (ROOT / (hashlib.sha256(os.getcwdb()).hexdigest() + ".lock")).open(
+    with (folder.parent / (hashlib.sha256(os.getcwdb()).hexdigest() + ".lock")).open(
         "w"
     ) as lock:
         try:
@@ -60,20 +88,14 @@ def run(folder):
             return
         try:
             args = json.load(sys.stdin)
-            with (folder / "events").open("w") as out:
-                rc = subprocess.run(
-                    args,
-                    check=False,
-                    stdin=subprocess.DEVNULL,
-                    stdout=out,
-                    stderr=subprocess.STDOUT,
-                    timeout=1800,
-                ).returncode
+            rc = execute(args, folder)
             with (folder / "events").open(errors="replace") as f:
                 report = summarize(f)
             ok = rc == 0 and report["finished"] and not report["error"]
             report.update(status="completed" if ok else "failed", exit=rc)
-            if not ok and not report["error"]:
+            if isinstance(rc, str):
+                report.update(status=rc, exit=None)
+            elif not ok and not report["error"]:
                 report["error"] = "Incomplete CLI output. Inspect local job events."
         except Exception as exc:  # noqa: BLE001 - isolate job and RPC failures
             report = {"status": "failed", "error": type(exc).__name__}
@@ -82,6 +104,8 @@ def run(folder):
 
 
 def call(name, a):
+    if name == "usage":
+        return usage(ROOT, a.get("day"), a.get("cwd"))
     if name == "models":
         visible = subprocess.check_output(
             [BIN, "models"], text=True, timeout=20
@@ -91,7 +115,28 @@ def call(name, a):
         cwd = Path(a["cwd"])
         if not cwd.is_absolute() or not cwd.is_dir():
             raise ValueError("Absolute project directory required")
-        model = MODELS[a.get("model", "flash")]
+        cwd = cwd.resolve()
+        requested = a.get("model", "auto")
+        choice = route(a["task"], requested)
+        failures = 0
+        if "retry" in a:
+            if "session" in a:
+                raise ValueError("Use either retry or session")
+            prev = job_dir(a["retry"])
+            meta = json.loads((prev / "meta").read_text())
+            prior = call("result", {"id": prev.name, "wait": 0})
+            if meta["cwd"] != str(cwd) or prior["status"] not in (
+                "failed",
+                "timeout",
+                "interrupted",
+            ):
+                raise ValueError("Retry requires a failed job in this project")
+            failures = meta.get("failures", 0) + 1
+            if requested == "auto" and (failures >= 2 or meta["model"] == "pro"):
+                choice = "pro"
+            if prior.get("session") and prior["status"] == "failed":
+                a = dict(a, session=prior["session"])
+        model = MODELS[choice]
         args = [BIN, "run", "--format", "json", "--model", model]
         if "session" in a:
             if not re.fullmatch(r"ses_[a-zA-Z0-9_-]+", a["session"]):
@@ -101,7 +146,17 @@ def call(name, a):
             raise ValueError("Invalid prompt")
         args.append(a["task"])
         folder = ROOT / uuid.uuid4().hex
-        folder.mkdir()
+        folder.mkdir(parents=True)
+        (folder / "meta").write_text(
+            json.dumps(
+                {
+                    "started": time.time(),
+                    "cwd": str(cwd),
+                    "model": choice,
+                    "failures": failures,
+                }
+            )
+        )
         p = subprocess.Popen(
             [sys.executable, "-B", str(Path(__file__).resolve()), str(folder)],
             cwd=cwd,
@@ -110,14 +165,18 @@ def call(name, a):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        threading.Thread(target=p.wait, daemon=True).start()
         with p.stdin:
             p.stdin.write(json.dumps(args).encode())
         return {"id": folder.name, "model": model}
-    if name != "result" or not re.fullmatch("[0-9a-f]{32}", a["id"]):
-        raise ValueError("Invalid tool or ID")
-    folder = ROOT / a["id"]
-    if not folder.is_dir():
-        raise ValueError("Unknown job")
+    if name not in ("result", "cancel"):
+        raise ValueError("Unknown tool")
+    folder = job_dir(a["id"])
+    if name == "cancel" and not (folder / "result").exists():
+        if time.time() - folder.stat().st_mtime > 1850:
+            return {"status": "interrupted"}
+        (folder / "cancel").touch(exist_ok=True)
+        return {"status": "cancelling"}
     end = time.monotonic() + max(0, min(25, a.get("wait", 20)))
     while not (folder / "result").exists():
         if time.time() - folder.stat().st_mtime > 1850:
@@ -141,7 +200,7 @@ def serve():
                 res = {
                     "protocolVersion": p["protocolVersion"],
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "opencode-worker", "version": "0.2.0"},
+                    "serverInfo": {"name": "opencode-worker", "version": "0.3.0"},
                 }
             elif method == "tools/list":
                 res = {

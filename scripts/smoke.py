@@ -42,7 +42,7 @@ def job(task, **kw):
 
 
 rpc("initialize", protocolVersion="2025-06-18")
-assert len(rpc("tools/list")["tools"]) == 3
+assert len(rpc("tools/list")["tools"]) == 5
 assert set(call("models")) == {"flash", "pro"}
 if "--live" in sys.argv:
     with tempfile.TemporaryDirectory() as d:
@@ -56,6 +56,10 @@ if "--live" in sys.argv:
             session=r["session"],
         )
         assert "SUN42" in r["text"]
+        counts = call("usage", cwd=d)
+        assert counts["flash"]["jobs"] == 2, counts
+        assert counts["flash"]["tokens"]["input"] > 0
+        print("usage verified", counts["flash"]["jobs"])
 p.stdin.close()
 assert p.wait() == 0
 print("PASS")
