@@ -14,7 +14,7 @@ class SyncTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(
             sync, "RECEIPTS", Path(tmp)
         ), patch.object(sync.remote, "hosts", return_value=["one", "two"]), patch.object(
-            sync.transfer, "snapshot", return_value={"base": "abc"}
+            sync.transfer, "snapshot", return_value={"base": "abc", "tree": "abc", "pack": ""}
         ), patch.object(sync.remote, "forward") as send:
             send.side_effect = [{"id": job} for job in jobs]
             tasks = [dict(host=h, cwd=tmp, sync=True, task="test") for h in ("one", "two")]
@@ -51,3 +51,18 @@ class SyncTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sync.submit("local", {})
             snapshot.assert_not_called()
+
+    def test_fallback_only_before_dispatch(self):
+        full = dict(base="head", tree="tree", pack="YWJj")
+        delta = dict(full, previous="old")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            sync, "RECEIPTS", Path(tmp)
+        ), patch.object(sync.remote, "hosts", return_value=["one"]), patch.object(
+            sync.transfer, "snapshot", side_effect=[delta, full, delta]
+        ), patch.object(sync.remote, "forward") as send:
+            send.side_effect = [{"cache_miss": True}, {"id": "c" * 32}, ValueError("SSH")]
+            job = sync.submit("one", dict(cwd=tmp, task="test"))
+            self.assertEqual((job["sync_mode"], job["pack_bytes"]), ("fallback", 6))
+            with self.assertRaisesRegex(ValueError, "SSH"):
+                sync.submit("one", dict(cwd=tmp, task="test"))
+            self.assertEqual(send.call_count, 3)

@@ -5,12 +5,15 @@ import codecs
 import hashlib
 import json
 import re
+import os
+import uuid
 from pathlib import Path
 
 import isolate
 import merge
 import remote
 import transfer
+import source_cache
 
 RECEIPTS = Path.home() / ".local/state/opencode-worker-v2/receipts"
 LIMIT = 32 * 1024 * 1024
@@ -28,19 +31,55 @@ def submit(host, args):
     if "session" in args or "retry" in args:
         raise ValueError("Sync requires a fresh task")
     cwd = args.pop("cwd")
-    source = transfer.snapshot(cwd)
+    path = str(Path(cwd).resolve())
+    key = hashlib.sha256(os.fsencode(path)).hexdigest()
     RECEIPTS.mkdir(mode=0o700, parents=True, exist_ok=True)
-    job = remote.forward(host, "_sync", dict(source=source, task=args))
-    record = dict(host=host, cwd=str(Path(cwd).resolve()), base=source["base"])
+    hint = RECEIPTS / f"{host}-{key}"
+    previous = hint.read_text().strip() if hint.is_file() else None
+    source = transfer.snapshot(cwd, previous=previous)
+
+    def send(snapshot):
+        return remote.forward(host, "_sync", dict(source=snapshot, task=args, key=key))
+
+    job = send(source)
+    sent = len(base64.b64decode(source["pack"]))
+    mode = "incremental" if source.get("previous") else "full"
+    # Only a pre-dispatch cache miss permits replay. Never retry SSH errors.
+    if mode == "incremental" and job == {"cache_miss": True}:
+        full = transfer.snapshot(cwd)
+        if full["base"] != source["base"]:
+            raise ValueError("HEAD changed during synchronization")
+        sent += len(base64.b64decode(full["pack"]))
+        mode = "fallback"
+        job = send(full)
+    record = dict(host=host, cwd=path, base=source["base"])
     with receipt(job["id"]).open("x") as stream:
         json.dump(record, stream)
-    return dict(job, host=host, source_base=source["base"])
+    try:
+        tmp = hint.with_suffix("." + uuid.uuid4().hex)
+        tmp.write_text(source["tree"])
+        tmp.replace(hint)
+    except OSError:
+        pass  # A missing hint only costs a full transfer next time.
+    return dict(job, host=host, source_base=source["base"], sync_mode=mode, pack_bytes=sent)
 
 
 def start(args, local):
     parent = Path.home() / ".local/state/opencode-worker-v2/sources"
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    repo = transfer.restore(args["source"], parent)
+    source, key = args["source"], args.get("key")
+    if source.get("previous"):
+        try:
+            prior = source_cache.previous(parent, key)
+            if prior is None:
+                return {"cache_miss": True}
+            repo = transfer.restore(source, parent, prior=prior)
+        except (OSError, RuntimeError, ValueError):
+            return {"cache_miss": True}
+    else:
+        repo = transfer.restore(source, parent)
+    if key:
+        source_cache.remember(parent, key, repo)
     return local("delegate", dict(args["task"], cwd=str(repo), isolate=True))
 
 

@@ -51,7 +51,15 @@ def _reject_submodules(repo, tree):
             raise ValueError("Submodules are not supported")
 
 
-def _pack(cwd, tree):
+_DEFAULT_LIMIT = object()
+
+
+def _pack(cwd, tree, exclude=None, limit=_DEFAULT_LIMIT):
+    if limit is _DEFAULT_LIMIT:
+        limit = MAX_PACK
+    revs = tree + "\n"
+    if exclude is not None:
+        revs += "^" + exclude + "\n"
     with subprocess.Popen(
         ["git", "pack-objects", "--stdout", "--revs", "--no-reuse-delta"],
         cwd=str(cwd),
@@ -60,18 +68,21 @@ def _pack(cwd, tree):
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     ) as proc:
-        proc.stdin.write((tree + "\n").encode("ascii"))
+        proc.stdin.write(revs.encode("ascii"))
         proc.stdin.close()
-        data = proc.stdout.read(MAX_PACK + 1)
-        if len(data) > MAX_PACK:
-            proc.kill()
-            raise ValueError("Git pack exceeds 32 MiB")
+        if limit is None:
+            data = proc.stdout.read()
+        else:
+            data = proc.stdout.read(limit + 1)
+            if len(data) > limit:
+                proc.kill()
+                raise ValueError("Git pack exceeds 32 MiB")
         if proc.wait():
             raise RuntimeError("git pack-objects failed")
         return data
 
 
-def snapshot(cwd):
+def snapshot(cwd, previous=None):
     """Return a JSON-ready snapshot of a clean Git root's HEAD tree."""
     cwd = Path(cwd)
     if not cwd.is_absolute():
@@ -111,12 +122,25 @@ def snapshot(cwd):
     if result.stdout:
         raise ValueError("Tracked files have uncommitted changes")
 
-    pack = _pack(cwd, tree)
-    return {
+    incremental = None
+    if (
+        isinstance(previous, str)
+        and len(previous) == len(tree)
+        and _SHA.fullmatch(previous)
+    ):
+        result = _run(cwd, ["cat-file", "-t", previous], env=_env())
+        if not result.returncode and result.stdout.strip() == b"tree":
+            incremental = previous
+
+    pack = _pack(cwd, tree, incremental)
+    data = {
         "base": base,
         "tree": tree,
         "pack": base64.b64encode(pack).decode("ascii"),
     }
+    if incremental is not None:
+        data["previous"] = incremental
+    return data
 
 
 def _parse(data):
@@ -143,20 +167,59 @@ def _parse(data):
         raise ValueError("snapshot pack is not valid base64") from exc
     if not pack or len(pack) > MAX_PACK:
         raise ValueError("Git pack is empty or exceeds 32 MiB")
-    return tree, pack
+    previous = None
+    if "previous" in data:
+        previous = data["previous"]
+        if (
+            not isinstance(previous, str)
+            or len(previous) != len(tree)
+            or not _SHA.fullmatch(previous)
+        ):
+            raise ValueError("snapshot hashes are invalid")
+    return tree, pack, previous
 
 
-def restore(data, parent):
+def restore(data, parent, prior=None):
     """Restore snapshot data into a new independent repository under parent."""
-    tree, pack = _parse(data)
+    tree, pack, previous = _parse(data)
     parent = Path(os.path.abspath(os.fspath(parent)))
     if not parent.is_dir():
         raise ValueError("parent must be an existing directory")
+
+    old_pack = None
+    if previous is not None:
+        if prior is None:
+            raise ValueError("Incremental snapshot requires a prior repository")
+        prior = Path(os.path.abspath(os.fspath(prior)))
+        if not prior.is_dir():
+            raise ValueError("prior must be an existing directory")
+        result = _run(prior, ["rev-parse", "--show-toplevel"], env=_env())
+        if result.returncode:
+            raise ValueError("prior must be a Git repository root")
+        top = Path(os.fsdecode(result.stdout.rstrip(b"\r\n"))).resolve()
+        if top != prior.resolve():
+            raise ValueError("prior must be a Git repository root")
+        result = _run(
+            prior,
+            ["rev-parse", "--verify", "--quiet", "HEAD^{tree}"],
+            env=_env(),
+        )
+        if result.returncode:
+            raise ValueError("prior repository must have a HEAD tree")
+        prior_tree = result.stdout.decode("ascii", "replace").strip()
+        if prior_tree != previous:
+            raise ValueError("prior HEAD tree does not match snapshot")
+        old_pack = _pack(prior, previous, limit=None)
 
     repo = Path(tempfile.mkdtemp(prefix="snapshot-", dir=str(parent)))
     try:
         fmt = "sha256" if len(tree) == 64 else "sha1"
         _git(repo, "init", "-q", "--object-format=" + fmt, env=_env())
+        if old_pack is not None:
+            try:
+                _git(repo, "unpack-objects", "-q", input=old_pack, env=_env())
+            except RuntimeError as exc:
+                raise ValueError("prior tree pack is invalid") from exc
         try:
             _git(repo, "unpack-objects", "-q", input=pack, env=_env())
         except RuntimeError as exc:
@@ -205,6 +268,9 @@ def restore(data, parent):
         restored_tree = _git(repo, "rev-parse", "HEAD^{tree}", env=_env())
         if restored_tree.decode("ascii").strip() != tree:
             raise ValueError("snapshot tree verification failed")
+        if previous is not None:
+            # Drop obsolete loose blobs in this newly created private repo only.
+            _git(repo, "prune", "--expire=now", env=_env())
         return repo
     except BaseException:
         shutil.rmtree(str(repo), ignore_errors=True)
