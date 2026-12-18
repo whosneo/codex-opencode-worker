@@ -1,10 +1,1 @@
-{
-  "mcpServers": {
-    "opencode-worker": {
-      "command": "node",
-      "args": [
-        "./scripts/opencode-worker-mcp.js"
-      ]
-    }
-  }
-}
+{"mcpServers":{"opencode-worker":{"command":"python3","args":["-B","./scripts/worker.py"]}}}

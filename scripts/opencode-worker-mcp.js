@@ -56,6 +56,7 @@ function taskRunning(state = readState()) {
 function resolveOpencodeBin() {
   const candidates = [
     process.env.OPENCODE_BIN,
+    "/Applications/OpenCode.app/Contents/Resources/opencode-cli",
     path.join(os.homedir(), ".opencode", "bin", "opencode"),
     "/opt/homebrew/bin/opencode",
     "/usr/local/bin/opencode"
@@ -88,14 +89,16 @@ function normalizeCwd(cwd) {
 }
 
 function buildArgs(input, cwd) {
-  const args = ["run", "--format", "json", "--dir", cwd];
+  input.model ||= "opencode-go/deepseek-v4.1-flash";
+  if (!["opencode-go/deepseek-v4.1-flash","opencode-go/deepseek-v4-pro"].includes(input.model)) throw Error("Go only");
+  const args = ["run", "--format", "json"];
   if (input.model) args.push("--model", String(input.model));
   if (input.agent) args.push("--agent", String(input.agent));
   if (input.title) args.push("--title", String(input.title));
   if (input.continueLast) args.push("--continue");
   if (input.session) args.push("--session", String(input.session));
   if (input.fork) args.push("--fork");
-  if (input.dangerouslySkipPermissions) args.push("--dangerously-skip-permissions");
+  if (input.dangerouslySkipPermissions) throw Error("Permission bypass disabled");
   if (Array.isArray(input.files)) {
     for (const file of input.files) args.push("--file", String(file));
   }
