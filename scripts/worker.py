@@ -282,7 +282,7 @@ def serve():
                 res = {
                     "protocolVersion": p["protocolVersion"],
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "opencode-worker", "version": "0.6.0"},
+                    "serverInfo": {"name": "opencode-worker", "version": "0.7.0"},
                 }
             elif method == "tools/list":
                 res = {

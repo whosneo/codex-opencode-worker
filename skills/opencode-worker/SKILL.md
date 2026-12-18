@@ -16,3 +16,5 @@ For independent changes in clean Git repositories use parallel with 1–4 tasks,
 For authorized cross-host development from a local clean Git root, set sync true per remote delegate or parallel item and pass the local cwd. Confirm the entire tracked HEAD is shareable with each target. Keep host and id for result. Once completed, call gather on the coordinator with ids from one repository and base. Read every page via offset and next, inspect individual jobs on conflict, and verify scope before repeating gather with identical ids and apply_sha256. Run tests locally. Never use remote review apply to integrate into the local project.
 
 Sync automatically reuses the last Git tree. Check sync_mode and pack_bytes for transfer diagnostics. A fallback is safe only on explicit pre-launch cache miss. Never replay an uncertain submission.
+
+Check snapshot_reused and cleanup on sync responses. Reused snapshots share Git metadata. Avoid commits and cross-worktree operations. Automatic cleanup only targets old clean synchronized copies. Never force-remove pending work.

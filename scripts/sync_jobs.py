@@ -2,13 +2,18 @@
 
 import base64
 import codecs
+import fcntl
+import subprocess
 import hashlib
 import json
 import re
 import os
 import uuid
+import time
 from pathlib import Path
 
+import housekeeping
+import reuse
 import isolate
 import merge
 import remote
@@ -67,10 +72,20 @@ def submit(host, args):
 def start(args, local):
     parent = Path.home() / ".local/state/opencode-worker-v2/sources"
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Serialize pointer updates, checkout registration and reclamation.
+    with (parent / ".dispatch.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _start(args, local, parent)
+
+
+def _start(args, local, parent):
     source, key = args["source"], args.get("key")
-    if source.get("previous"):
+    prior = source_cache.previous(parent, key) if key else None
+    reused = prior is not None and reuse.reusable(prior, source["tree"])
+    if reused:
+        repo = prior
+    elif source.get("previous"):
         try:
-            prior = source_cache.previous(parent, key)
             if prior is None:
                 return {"cache_miss": True}
             repo = transfer.restore(source, parent, prior=prior)
@@ -78,9 +93,18 @@ def start(args, local):
             return {"cache_miss": True}
     else:
         repo = transfer.restore(source, parent)
-    if key:
+    if key and not reused:
         source_cache.remember(parent, key, repo)
-    return local("delegate", dict(args["task"], cwd=str(repo), isolate=True))
+    cleaned = None
+    try:
+        stamp = parent / ".last-sweep"
+        if not stamp.exists() or time.time() - stamp.stat().st_mtime >= 86400:
+            cleaned = housekeeping.sweep(parent, Path.home() / ".codex/worktrees")
+            stamp.touch()
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
+        cleaned = {"skipped": True}
+    job = local("delegate", dict(args["task"], cwd=str(repo), isolate=True))
+    return dict(job, snapshot_reused=reused, cleanup=cleaned)
 
 
 def export(folder):
