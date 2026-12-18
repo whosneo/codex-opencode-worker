@@ -10,6 +10,7 @@ from pathlib import Path
 import batch
 import isolate
 import remote
+import sync_jobs
 
 
 def configure():
@@ -24,6 +25,16 @@ def configure():
 def rpc(name, args, local):
     args = dict(args)
     host = args.pop("host", "local")
+    if name.startswith("_"):
+        raise ValueError("Internal RPC only")
+    if name == "gather":
+        return sync_jobs.gather(args)
+    if name == "delegate":
+        sync = args.pop("sync", False)
+        if not isinstance(sync, bool):
+            raise ValueError("sync must be boolean")
+        if sync:
+            return sync_jobs.submit(host, args)
     if name == "hosts":
         return ["local", *remote.hosts()]
     if name == "parallel":
@@ -44,7 +55,11 @@ def single(local):
         request = json.load(sys.stdin)
         if "host" in request["args"] or request["name"] in ("parallel", "hosts"):
             raise ValueError("Nested forwarding disabled")
-        response = {"data": local(request["name"], request["args"])}
+        if request["name"] == "_sync":
+            data = sync_jobs.start(request["args"], local)
+        else:
+            data = local(request["name"], request["args"])
+        response = {"data": data}
     except Exception as exc:  # noqa: BLE001
         response = {"error": str(exc)[:240]}
     print(json.dumps(response))

@@ -33,3 +33,7 @@ python3 -B scripts/check.py
 - isolate.py 以 HEAD 创建 detached 工作树。测试 Git 行为只用临时仓库。保持审查和应用分离，应用前重新计算摘要。不得自动提交、合并或强制清理用户工作树。
 
 SDK 离线测试使用 `node --test scripts/test_sdk.mjs`。实测切换模型或续接前应确认目标目录和服务返回的 providerID、模型 ID 一致。
+
+## 跨机源码同步
+
+sync_jobs.py 保存调度端任务关联，transfer.py 仅传 Git 树，merge.py 用临时索引汇总。保持 sync 显式启用，内部 RPC 不对 MCP 开放。测试需覆盖历史及未跟踪文件排除、冲突无写入、摘要变化拒绝应用。跨机实测使用临时仓库和无敏感信息的样例。

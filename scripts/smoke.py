@@ -48,7 +48,7 @@ def job(task, **kw):
 
 
 rpc("initialize", protocolVersion="2025-06-18")
-assert len(rpc("tools/list")["tools"]) == 8
+assert len(rpc("tools/list")["tools"]) == 9
 assert set(call("models")) == {"flash", "pro"}
 if "--live" in sys.argv:
     with tempfile.TemporaryDirectory() as d:

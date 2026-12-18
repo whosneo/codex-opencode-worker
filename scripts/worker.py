@@ -69,6 +69,7 @@ TOOLS = [
 
 
 TOOLS[0][2].update(
+    sync={"type": "boolean", "description": "Ship local clean HEAD to SSH host. Use gather for local review."},
     isolate={"type": "boolean", "description": "Use a detached worktree at clean HEAD"},
     backend={"enum": ["cli", "sdk"], "type": "string"},
 )
@@ -87,6 +88,16 @@ for _, _, props, _ in TOOLS:
     }
 TOOLS.extend(
     [
+        (
+            "gather",
+            "Combine completed synced jobs locally. Read all pages before applying by SHA256.",
+            {
+                "ids": {"type": "array", "items": STR, "minItems": 1, "maxItems": 4},
+                "offset": {"type": "integer", "minimum": 0},
+                "apply_sha256": STR,
+            },
+            ["ids"],
+        ),
         ("hosts", "List local and allowed SSH targets.", {}, []),
         (
             "parallel",
@@ -155,6 +166,8 @@ def call(name, a):
 
 
 def local_call(name, a):
+    if name == "_export":
+        return control.sync_jobs.export(job_dir(a["id"]))
     if name == "review":
         return control.review(job_dir(a["id"]), a)
     if name == "usage":
@@ -269,7 +282,7 @@ def serve():
                 res = {
                     "protocolVersion": p["protocolVersion"],
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "opencode-worker", "version": "0.4.0"},
+                    "serverInfo": {"name": "opencode-worker", "version": "0.5.0"},
                 }
             elif method == "tools/list":
                 res = {

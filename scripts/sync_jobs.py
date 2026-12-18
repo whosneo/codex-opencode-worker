@@ -1,0 +1,89 @@
+"""Ship HEAD trees to trusted workers and gather their changes locally."""
+
+import base64
+import codecs
+import hashlib
+import json
+import re
+from pathlib import Path
+
+import isolate
+import merge
+import remote
+import transfer
+
+RECEIPTS = Path.home() / ".local/state/opencode-worker-v2/receipts"
+LIMIT = 32 * 1024 * 1024
+
+
+def receipt(job):
+    if not isinstance(job, str) or not re.fullmatch("[0-9a-f]{32}", job):
+        raise ValueError("Invalid sync job ID")
+    return RECEIPTS / job
+
+
+def submit(host, args):
+    if host not in remote.hosts():
+        raise ValueError("Sync requires an allowed SSH host")
+    if "session" in args or "retry" in args:
+        raise ValueError("Sync requires a fresh task")
+    cwd = args.pop("cwd")
+    source = transfer.snapshot(cwd)
+    RECEIPTS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    job = remote.forward(host, "_sync", dict(source=source, task=args))
+    record = dict(host=host, cwd=str(Path(cwd).resolve()), base=source["base"])
+    with receipt(job["id"]).open("x") as stream:
+        json.dump(record, stream)
+    return dict(job, host=host, source_base=source["base"])
+
+
+def start(args, local):
+    parent = Path.home() / ".local/state/opencode-worker-v2/sources"
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    repo = transfer.restore(args["source"], parent)
+    return local("delegate", dict(args["task"], cwd=str(repo), isolate=True))
+
+
+def export(folder):
+    meta = json.loads((folder / "meta").read_text())
+    if json.loads((folder / "result").read_text())["status"] != "completed":
+        raise ValueError("Only completed tasks can be gathered")
+    patch = isolate.diff(meta["worktree"], meta["base"])
+    if len(patch) > LIMIT:
+        raise ValueError("Patch exceeds 32 MiB")
+    return base64.b64encode(patch).decode("ascii")
+
+
+def gather(args):
+    ids = args["ids"]
+    if not isinstance(ids, list) or not 1 <= len(ids) <= 4 or len(set(ids)) != len(ids):
+        raise ValueError("Expected 1–4 distinct sync job IDs")
+    records = [json.loads(receipt(job).read_text()) for job in ids]
+    cwd, base = records[0]["cwd"], records[0]["base"]
+    patches = []
+    for job, record in zip(ids, records):
+        if (record["cwd"], record["base"]) != (cwd, base):
+            raise ValueError("Jobs must share one local repository and HEAD")
+        data = remote.forward(record["host"], "_export", {"id": job})
+        patch = base64.b64decode(data, validate=True)
+        if patch:
+            patches.append(patch)
+    patch = merge.combine(cwd, base, patches) if patches else b""
+    digest = hashlib.sha256(patch).hexdigest()
+    info = dict(cwd=cwd, base=base, sha256=digest, bytes=len(patch), ids=ids)
+    if "apply_sha256" in args:
+        if not patch or args["apply_sha256"] != digest:
+            raise ValueError("Empty or changed patch; gather again")
+        merge.apply(cwd, base, patch)
+        return dict(info, applied=True)
+    offset = args.get("offset", 0)
+    if not isinstance(offset, int) or offset < 0:
+        raise ValueError("Invalid offset")
+    page = patch[offset:offset + 4000]
+    # Avoid splitting UTF-8 characters across pages.
+    info["diff"], size = codecs.utf_8_decode(
+        page, "replace", offset + len(page) >= len(patch)
+    )
+    if offset + size < len(patch):
+        info["next"] = offset + size
+    return info

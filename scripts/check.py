@@ -60,6 +60,7 @@ try:
             "review",
             "hosts",
             "parallel",
+            "gather",
         }
         for x in r["data"]
     )
