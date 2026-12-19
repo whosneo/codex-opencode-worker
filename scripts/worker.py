@@ -14,6 +14,7 @@ from pathlib import Path
 
 import control
 import archive
+import verify
 from lifecycle import execute
 from policy import route, usage
 from summary import summarize
@@ -34,7 +35,7 @@ STR = {"type": "string"}
 TOOLS = [
     (
         "delegate",
-        "Start an OpenCode Go task on the chosen host. Return job ID. Use only for authorized project work. Optional session resumes prior work.",
+        "Start an OpenCode Go task on the chosen host. Return job ID. Use only for authorized project work. Optional delivery mode, verify command and session resume.",
         {
             "cwd": STR,
             "task": STR,
@@ -42,14 +43,31 @@ TOOLS = [
             "session": STR,
             "retry": {
                 "type": "string",
-                "description": "Previous failed job ID in this directory. Send a fresh corrective task after inspecting changes. Two failures promote auto to Pro.",
+                "description": "Previous failed job ID in this directory. Send a fresh corrective task after inspecting changes.",
+            },
+            "delivery": {
+                "type": "boolean",
+                "description": "Ask the model to implement, test, fix, self-review and report briefly",
+            },
+            "verify": {
+                "type": "array",
+                "items": STR,
+                "minItems": 1,
+                "maxItems": 64,
+                "description": "Caller-authorized argv run without a shell after model completion",
+            },
+            "verify_timeout": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 600,
+                "description": "Verification timeout in seconds (default 120)",
             },
         },
         ["cwd", "task"],
     ),
     (
         "result",
-        "Wait up to 25 seconds for compact results including session and tokens. Repeat while running.",
+        "Wait up to 25 seconds for compact results including session, verification and tokens. Repeat while running.",
         {"id": STR, "wait": {"type": "integer", "minimum": 0, "maximum": 25}},
         ["id"],
     ),
@@ -81,6 +99,33 @@ TOOLS.append(
         {"id": STR, "offset": {"type": "integer", "minimum": 0}, "apply_sha256": STR},
         ["id"],
     )
+)
+TOOLS.append(
+    (
+        "collect",
+        "Collect compact status and delivery summaries for 1-16 jobs on local or allowed SSH hosts with bounded wait. Pass prior states as known to return only changes.",
+        {
+            "jobs": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": {
+                    "type": "object",
+                    "properties": {"id": STR, "host": STR},
+                    "required": ["id"],
+                    "additionalProperties": False,
+                },
+            },
+            "wait": {"type": "integer", "minimum": 0, "maximum": 25},
+            "known": {"type": "object", "additionalProperties": STR},
+        },
+        ["jobs"],
+    )
+)
+DELIVERY_PREFIX = (
+    "完整交付模式：请在本任务中自行完成实现，运行相关测试，修复失败用例和问题，完成一次自审，"
+    "最后给出简短交付报告（改动、测试结果、遗留风险）。"
+    "只处理授权范围内的文件；不要提交、推送、合并、部署或请求额外授权；遇到权限或信息阻塞时说明并停止。\n\n"
 )
 for _, _, props, _ in TOOLS:
     props["host"] = {
@@ -150,6 +195,7 @@ def owns_session(session):
 
 
 def run(folder):
+    meta = {}
     with (folder.parent / (hashlib.sha256(os.getcwdb()).hexdigest() + ".lock")).open(
         "w"
     ) as lock:
@@ -175,6 +221,39 @@ def run(folder):
                 report.update(status=rc, exit=None)
             elif not ok and not report["error"]:
                 report["error"] = "Incomplete CLI output. Inspect local job events."
+            report["model_status"] = report["status"]
+            if isinstance(meta.get("model"), str):
+                report["model"] = meta["model"]
+            configured = meta.get("verify")
+            if isinstance(configured, list):
+                if report["status"] == "completed":
+                    # Start a fresh liveness window for the verification phase.
+                    (folder / "verification").touch()
+                    evidence = verify.run(
+                        configured,
+                        meta.get("worktree") or meta["cwd"],
+                        folder,
+                        meta.get("verify_timeout", verify.DEFAULT_TIMEOUT),
+                    )
+                else:
+                    evidence = {
+                        "status": "skipped",
+                        "exit": None,
+                        "duration_ms": 0,
+                    }
+                (folder / "verification").write_text(json.dumps(evidence))
+                report["verification"] = evidence
+                if report["status"] == "completed" and evidence["status"] != "passed":
+                    if evidence["status"] == "timeout":
+                        report["status"] = "timeout"
+                        report["exit"] = None
+                        report["error"] = report.get("error") or "Verification timed out"
+                    elif evidence["status"] == "cancelled":
+                        report["status"] = "cancelled"
+                        report["exit"] = None
+                    else:
+                        report["status"] = "failed"
+                        report["error"] = report.get("error") or "Verification failed"
         except Exception as exc:  # noqa: BLE001 - isolate job and RPC failures
             report = {"status": "failed", "error": type(exc).__name__}
         # Persist execution outcome before session maintenance.
@@ -207,8 +286,22 @@ def local_call(name, a):
         if not cwd.is_absolute() or not cwd.is_dir():
             raise ValueError("Absolute project directory required")
         cwd = cwd.resolve()
+        task = a["task"]
+        if (
+            not isinstance(task, str)
+            or not task.strip()
+            or task.lstrip().startswith("-")
+        ):
+            raise ValueError("Invalid prompt")
+        delivery = a.get("delivery", False)
+        if not isinstance(delivery, bool):
+            raise ValueError("delivery must be boolean")
+        command = verify.command(a["verify"]) if "verify" in a else None
+        if "verify_timeout" in a and command is None:
+            raise ValueError("verify_timeout requires verify")
+        timeout = verify.timeout(a.get("verify_timeout")) if command else None
         requested = a.get("model", "auto")
-        choice = route(a["task"], requested)
+        choice = route(task, requested)
         failures = 0
         extra = {}
         if a.get("isolate") and ("retry" in a or "session" in a):
@@ -230,42 +323,42 @@ def local_call(name, a):
                     "Inspect isolated changes and start a fresh isolated job"
                 )
             failures = meta.get("failures", 0) + 1
-            if requested == "auto" and (failures >= 2 or meta["model"] == "pro"):
-                choice = "pro"
             if prior.get("session") and prior["status"] == "failed":
                 a = dict(a, session=prior["session"])
+        if delivery:
+            task = DELIVERY_PREFIX + task
+        launch = dict(a, task=task)
         model = MODELS[choice]
         args = [BIN, "run", "--format", "json", "--model", model]
-        if "session" in a:
-            if not re.fullmatch(r"ses_[a-zA-Z0-9_-]+", a["session"]):
+        if "session" in launch:
+            if not re.fullmatch(r"ses_[a-zA-Z0-9_-]+", launch["session"]):
                 raise ValueError("Invalid session")
-            args.extend(["--session", a["session"]])
-        if not a["task"].strip() or a["task"].lstrip().startswith("-"):
-            raise ValueError("Invalid prompt")
-        args.append(a["task"])
-        backend = a.get("backend", "cli")
+            args.extend(["--session", launch["session"]])
+        args.append(task)
+        backend = launch.get("backend", "cli")
         if backend == "sdk":
-            args = control.sdk_args(model, a)
+            args = control.sdk_args(model, launch)
         elif backend != "cli":
             raise ValueError("Invalid backend")
         folder = ROOT / uuid.uuid4().hex
         folder.mkdir(parents=True)
-        if a.get("isolate"):
+        if launch.get("isolate"):
             extra = control.checkout(folder, cwd)
-        (folder / "meta").write_text(
-            json.dumps(
-                {
-                    **extra,
-                    "archive_owned": owns_session(a.get("session")),
-                    "session": a.get("session"),
-                    "backend": backend,
-                    "started": time.time(),
-                    "cwd": str(cwd),
-                    "model": choice,
-                    "failures": failures,
-                }
-            )
-        )
+        recorded = {
+            **extra,
+            "archive_owned": owns_session(launch.get("session")),
+            "session": launch.get("session"),
+            "backend": backend,
+            "started": time.time(),
+            "cwd": str(cwd),
+            "model": choice,
+            "failures": failures,
+        }
+        if command is not None:
+            recorded.update(verify=command, verify_timeout=timeout)
+        if delivery:
+            recorded["delivery"] = True
+        (folder / "meta").write_text(json.dumps(recorded))
         p = subprocess.Popen(
             [sys.executable, "-B", str(Path(__file__).resolve()), str(folder)],
             cwd=extra.get("worktree", cwd),
@@ -309,7 +402,7 @@ def serve():
                 res = {
                     "protocolVersion": p["protocolVersion"],
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "opencode-worker", "version": "0.8.0"},
+                    "serverInfo": {"name": "opencode-worker", "version": "0.9.0"},
                 }
             elif method == "tools/list":
                 res = {

@@ -17,12 +17,23 @@ class SyncTests(unittest.TestCase):
             sync.transfer, "snapshot", return_value={"base": "abc", "tree": "abc", "pack": ""}
         ), patch.object(sync.remote, "forward") as send:
             send.side_effect = [{"id": job} for job in jobs]
-            tasks = [dict(host=h, cwd=tmp, sync=True, task="test") for h in ("one", "two")]
+            extras = {
+                "delivery": True,
+                "verify": ["echo", "ok"],
+                "verify_timeout": 9,
+            }
+            tasks = [
+                dict(host=h, cwd=tmp, sync=True, task="test", **extras)
+                for h in ("one", "two")
+            ]
             result = control.rpc("parallel", {"tasks": tasks}, None)
             self.assertEqual([r["host"] for r in result], ["one", "two"])
             for call in send.call_args_list:
                 self.assertEqual(call.args[1], "_sync")
-                self.assertNotIn("cwd", call.args[2]["task"])
+                forwarded = call.args[2]["task"]
+                self.assertNotIn("cwd", forwarded)
+                for key, value in extras.items():
+                    self.assertEqual(forwarded[key], value)
             send.side_effect = None
             send.return_value = base64.b64encode(b"patch").decode()
             data = "字" * 2000

@@ -1,4 +1,4 @@
-"""Conservative model routing and local usage aggregation."""
+"""Model selection and local usage aggregation."""
 
 import json
 import math
@@ -9,137 +9,15 @@ from pathlib import Path
 
 MODELS = ("flash", "pro")
 
-COMPLEX_KEYWORDS = {
-    "debugging": (
-        "hard debugging",
-        "hard debug",
-        "hard bug",
-        "hard to debug",
-        "difficult debugging",
-        "difficult debug",
-        "complex debugging",
-        "complex debug",
-        "deep debugging",
-        "root cause",
-        "root-cause",
-        "subtle bug",
-        "tricky bug",
-        "heisenbug",
-        "flaky test",
-        "flaky tests",
-        "intermittent failure",
-        "intermittent bug",
-        "memory leak",
-        "memory corruption",
-        "use-after-free",
-        "segmentation fault",
-        "segfault",
-        "crash dump",
-        "难调试",
-        "难以调试",
-        "困难调试",
-        "复杂调试",
-        "深度调试",
-        "根因",
-        "疑难",
-        "棘手",
-        "偶现",
-        "内存泄漏",
-        "内存泄露",
-        "段错误",
-        "崩溃分析",
-    ),
-    "concurrency": (
-        "concurrency",
-        "concurrent",
-        "race condition",
-        "race conditions",
-        "data race",
-        "data races",
-        "deadlock",
-        "deadlocks",
-        "livelock",
-        "lock contention",
-        "thread safety",
-        "thread-safe",
-        "thread safe",
-        "threading",
-        "multi-threaded",
-        "multi-threading",
-        "multithreading",
-        "atomicity",
-        "mutex",
-        "semaphore",
-        "并发",
-        "竞态",
-        "数据竞争",
-        "死锁",
-        "活锁",
-        "线程安全",
-        "锁竞争",
-        "多线程",
-        "原子性",
-        "互斥锁",
-        "信号量",
-    ),
-    "architecture": (
-        "architecture",
-        "architectural",
-        "system design",
-        "distributed system",
-        "distributed systems",
-        "microservice",
-        "microservices",
-        "service mesh",
-        "domain modeling",
-        "domain model",
-        "cross-service",
-        "multi-service",
-        "跨服务",
-        "跨模块",
-        "架构",
-        "系统设计",
-        "分布式",
-        "微服务",
-        "服务拆分",
-        "模块拆分",
-        "领域模型",
-        "技术选型",
-        "整体设计",
-    ),
-}
-
-
-def _compile_keywords(words):
-    english = sorted((word for word in words if word.isascii()), key=len, reverse=True)
-    chinese = tuple(word for word in words if not word.isascii())
-    pattern = None
-    if english:
-        pattern = re.compile(
-            r"(?<![a-z0-9])(?:"
-            + "|".join(re.escape(word) for word in english)
-            + r")(?![a-z0-9])",
-            re.IGNORECASE,
-        )
-    return pattern, chinese
-
-
-_MATCHERS = tuple(_compile_keywords(words) for words in COMPLEX_KEYWORDS.values())
-
 
 def route(task, model="auto"):
-    """Return flash or pro. Explicit exact models always win."""
+    """Return flash or pro. Auto always uses Flash; explicit models win."""
     if model == "flash" or model == "pro":
         return model
     if model != "auto":
         raise ValueError("model must be auto, flash, or pro")
     if not isinstance(task, str):
         raise TypeError("task must be a string")
-    for pattern, chinese in _MATCHERS:
-        if pattern is not None and pattern.search(task):
-            return "pro"
-        if any(word in task for word in chinese):
-            return "pro"
     return "flash"
 
 

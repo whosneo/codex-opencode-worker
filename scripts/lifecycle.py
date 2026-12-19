@@ -44,6 +44,10 @@ def execute(args, folder, timeout=1800):
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
+    return wait_for_child(proc, cancel, timeout)
+
+
+def wait_for_child(proc, cancel, timeout):
     deadline = time.monotonic() + timeout
     try:
         while True:

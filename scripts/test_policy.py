@@ -34,10 +34,10 @@ class TestRoute(unittest.TestCase):
             with self.assertRaises(ValueError):
                 route("fix typo", value)
 
-    def test_auto_conservative_keywords(self):
-        self.assertEqual(route("fix a typo in the README"), "flash")
-        self.assertEqual(route("修复文档错别字"), "flash")
+    def test_auto_always_uses_flash(self):
         for task in (
+            "fix a typo in the README",
+            "修复文档错别字",
             "hard debugging a subtle bug",
             "root cause analysis for a flaky test",
             "排查死锁和竞态问题",
@@ -45,8 +45,8 @@ class TestRoute(unittest.TestCase):
             "redesign the distributed system architecture",
             "进行分布式架构设计和技术选型",
         ):
-            self.assertEqual(route(task), "pro", task)
-        self.assertEqual(route("make error handling graceful"), "flash")
+            self.assertEqual(route(task), "flash", task)
+            self.assertEqual(route(task, "auto"), "flash", task)
 
     def test_auto_rejects_non_string_task(self):
         with self.assertRaises(TypeError):

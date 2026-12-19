@@ -54,24 +54,33 @@ class TestRetry(unittest.TestCase):
         args = json.loads(self.launched[-1].stdin.data)
         return args[args.index("--model") + 1]
 
-    def test_retry_after_two_failures_upgrades_to_pro(self):
+    def test_retry_stays_flash_after_failures(self):
         got = self.delegate(self.proj, retry=self.add_job(self.proj))
         self.assertEqual(got["model"], worker.MODELS["flash"])
         self.assertEqual(self.job_meta(got["id"]), ("flash", 1))
         (self.root / got["id"] / "result").write_text('{"status": "failed"}')
         got = self.delegate(self.proj, retry=got["id"])
+        self.assertEqual(got["model"], worker.MODELS["flash"])
+        self.assertEqual(self.model_arg(), worker.MODELS["flash"])
+        self.assertEqual(self.job_meta(got["id"]), ("flash", 2))
+
+    def test_retry_does_not_promote_prior_pro(self):
+        prior = self.add_job(self.proj, model="pro", failures=2)
+        got = self.delegate(self.proj, retry=prior, task="hard debugging")
+        self.assertEqual(got["model"], worker.MODELS["flash"])
+        self.assertEqual(self.model_arg(), worker.MODELS["flash"])
+
+    def test_explicit_model_override_on_retry(self):
+        prior = self.add_job(self.proj, model="pro", failures=2)
+        got = self.delegate(self.proj, model="pro", retry=prior, task="fix typo")
         self.assertEqual(got["model"], worker.MODELS["pro"])
         self.assertEqual(self.model_arg(), worker.MODELS["pro"])
-        self.assertEqual(self.job_meta(got["id"]), ("pro", 2))
-
-    def test_explicit_flash_override_on_retry(self):
-        prior = self.add_job(self.proj, model="pro", failures=2)
+        self.assertEqual(self.job_meta(got["id"]), ("pro", 3))
         got = self.delegate(
             self.proj, model="flash", retry=prior, task="hard debugging"
         )
         self.assertEqual(got["model"], worker.MODELS["flash"])
         self.assertEqual(self.model_arg(), worker.MODELS["flash"])
-        self.assertEqual(self.job_meta(got["id"]), ("flash", 3))
 
     def test_retry_rejected_across_projects(self):
         prior = self.add_job(self.proj)

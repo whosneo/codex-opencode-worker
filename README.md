@@ -22,14 +22,15 @@ python3 -B scripts/check.py
 | 工具 | 参数和行为 |
 |---|---|
 | models | 查询主机可见的 Go Flash 和 Pro |
-| delegate | 传绝对路径 cwd、任务 task，返回任务 id 和实际选择的模型。model 默认 auto，支持 flash 或 pro |
-| result | 传 id 和可选 wait（0 至 25 秒）。running 时继续查询。最终返回最多 1500 字符回答、session、工具次数和 Token 明细 |
+| delegate | 传绝对路径 cwd、任务 task，返回任务 id 和实际选择的模型。model 默认 auto 且始终使用 Flash，显式 pro 兼容；可选 delivery（完整交付模式）、verify（argv 数组）和 verify_timeout（秒，默认 120，最大 600） |
+| result | 传 id 和可选 wait（0 至 25 秒）。running 时继续查询。最终返回最多 1500 字符回答、session、工具次数、Token 明细、model_status 和可选 verification 证据 |
+| collect | 传 1 至 16 项 jobs（每项 id 和可选 host）、可选 wait（0 至 25 秒）与 known（上次 states）。返回紧凑状态、交付摘要和 states，known 匹配的未变化项不重复返回 |
 | cancel | 传 id 请求停止本任务的 CLI 进程组，随后用 result 确认终态。已写文件不会回滚，需另核实共享服务中是否有残留执行 |
 | usage | 按模型统计本机任务，支持 day（本机起始日期 YYYY-MM-DD）和 cwd（绝对路径）交集过滤。只统计同时具备元数据和有效结果及用量字段的记录，不推算账单 |
 
-例如让 Codex 在当前项目用 Flash 补测试，验收后用同一 session 纠正失败用例，最后查今天该项目的用量。自动模式按中英文关键词判定，架构、并发、复杂排错倾向 Pro，其余用 Flash。显式模型优先。
+例如让 Codex 在当前项目用 Flash 补测试，验收后用同一 session 纠正失败用例，最后查今天该项目的用量。auto 始终选择 Flash，不再按任务关键词或重试次数自动升级；需要 Pro 时显式传 `model: "pro"`。
 
-重试前检查工作目录和运行状态。用 delegate 传原 cwd、新 task 和 retry（上次失败任务 id）。接受 failed、timeout、interrupted。普通失败有 session 时续接，超时和中断另开会话。auto 对连续两次失败的重试链升级到 Pro，已用 Pro 则保持。不会自动重放写操作。retry 和 session 互斥。
+重试前检查工作目录和运行状态。用 delegate 传原 cwd、新 task 和 retry（上次失败任务 id）。接受 failed、timeout、interrupted。普通失败有 session 时续接，超时和中断另开会话。auto 重试仍用 Flash，不自动升级；显式传 `model: "pro"` 才使用 Pro。不会自动重放写操作。retry 和 session 互斥。
 
 ## 运行边界
 
@@ -86,3 +87,10 @@ CLI 和 SDK 任务成功完成后，worker 自动归档本工具新建的 OpenCo
 归档通过官方客户端执行，需要 Node.js 22+ 和项目锁定的 @opencode/client。缺少依赖或服务异常会在结果 archive 字段返回失败，已完成的开发结果仍保留。恢复失败会停止续接并返回失败，避免在状态不明确时继续执行。归档与源码补丁审查独立，工作树继续遵守原有保留规则。
 
 用 python3 -B scripts/smoke.py --live --archive 验证 CLI 的创建、归档、恢复和续接，用 --sdk 追加验证 SDK。真实测试会使用 Go 额度。
+
+## 完整交付、独立验证和集中收取（0.9）
+
+- `delivery: true` 只给 OpenCode 注入明确的完整交付要求：自行实现、运行测试、修复失败、自审并给出简短交付报告；不创建自主代理，不自动授权，不自动提交、合并或推送。`parallel` 每项任务和 `sync` 远程任务保留该参数。
+- `verify` 是调用方提供的 argv 数组，按 `shell=False` 执行，cwd 为任务实际项目目录（隔离任务为工作树），不会在模型进程内运行。默认超时 120 秒、最大 600 秒。丢弃标准输出和错误输出，仅记录状态、退出码、耗时和启动错误。命令参数会保存到任务元数据，请勿传入凭据。证据保存在任务目录 `verification` 并放入 result 的 `verification`，不复制原始事件、推理内容、环境变量或凭据。验证命令本身属于调用方授权的项目任务。
+- 模型状态、验证结果和人工审查分开：result 的 `model_status` 表示模型执行结果，`verification.status` 为 passed、failed、timeout、cancelled 或 skipped。验证未通过、超时或取消时任务不会标为 completed；取消或超时终止整个验证进程组。只有模型成功且验证通过（或未要求验证）才归档会话。旧调用不传新增参数时行为兼容。
+- `collect` 复用 result 查询并可混合 local 与白名单 SSH，按任务并行查询，单次等待有界（wait 0 至 25 秒）。每项包含 `state`、`model_completed`、`verified`、`review`、`verification`、`summary`、`error`、`session`、`model` 和可用时 `tokens`：`state` 区分 running、awaiting_review、verification_passed、verification_failed、verification_timeout、verification_cancelled 及模型失败状态；`verified: true` 只表示验证通过，`review: "pending"` 表示仍需人工审查，应用补丁前照常使用 review 或 gather。传上次返回的 `states` 作为 `known` 时只返回变化项。MCP 不支持主动唤醒，collect 只做有界等待和变化检测，需低频再次调用。

@@ -61,6 +61,7 @@ try:
             "hosts",
             "parallel",
             "gather",
+            "collect",
         }
         for x in r["data"]
     )

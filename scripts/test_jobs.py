@@ -17,7 +17,7 @@ class JobTest(unittest.TestCase):
                 patch.object(worker, "BIN", str(fake)),
             ):
                 job = worker.call("delegate", {"cwd": d, "task": "debug deadlock"})
-                self.assertEqual(job["model"], worker.MODELS["pro"])
+                self.assertEqual(job["model"], worker.MODELS["flash"])
                 ref = {"id": job["id"]}
                 self.assertEqual(
                     worker.call("result", dict(ref, wait=1))["status"], "running"
@@ -27,6 +27,6 @@ class JobTest(unittest.TestCase):
                     worker.call("result", dict(ref, wait=7))["status"], "cancelled"
                 )
                 self.assertEqual(
-                    worker.call("usage", {"cwd": d})["pro"]["statuses"],
+                    worker.call("usage", {"cwd": d})["flash"]["statuses"],
                     {"cancelled": 1},
                 )

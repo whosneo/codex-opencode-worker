@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 import batch
+import collect as collector
 import isolate
 import remote
 import sync_jobs
@@ -39,6 +40,16 @@ def rpc(name, args, local):
         return ["local", *remote.hosts()]
     if name == "parallel":
         return batch.dispatch(args["tasks"], lambda item: rpc("delegate", item, local))
+    if name == "collect":
+        return collector.run(
+            args,
+            lambda item, wait: rpc(
+                "result",
+                {"id": item["id"], "host": item["host"], "wait": wait},
+                local,
+            ),
+            default_host=host,
+        )
     if host != "local":
         data = remote.forward(host, name, args)
     else:
@@ -53,7 +64,11 @@ def single(local):
 
     try:
         request = json.load(sys.stdin)
-        if "host" in request["args"] or request["name"] in ("parallel", "hosts"):
+        if "host" in request["args"] or request["name"] in (
+            "parallel",
+            "hosts",
+            "collect",
+        ):
             raise ValueError("Nested forwarding disabled")
         if request["name"] == "_sync":
             data = sync_jobs.start(request["args"], local)
