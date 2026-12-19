@@ -43,6 +43,8 @@ def job(task, **kw):
         if r["status"] != "running":
             print(str(r)[:450], flush=True)
             assert r["status"] == "completed"
+            if "--archive" in sys.argv:
+                assert r.get("archive", {}).get("status") == "success", r.get("archive")
             return r
     raise TimeoutError
 

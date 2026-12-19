@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 
 import control
+import archive
 from lifecycle import execute
 from policy import route, usage
 from summary import summarize
@@ -134,6 +135,20 @@ def job_dir(job):
     return folder
 
 
+def owns_session(session):
+    if session is None:
+        return True
+    for folder in ROOT.glob("*"):
+        try:
+            meta = json.loads((folder / "meta").read_text())
+            report = json.loads((folder / "result").read_text())
+            if meta.get("archive_owned") is True and report.get("session") == session:
+                return True
+        except (OSError, ValueError, TypeError):
+            continue
+    return False
+
+
 def run(folder):
     with (folder.parent / (hashlib.sha256(os.getcwdb()).hexdigest() + ".lock")).open(
         "w"
@@ -146,6 +161,11 @@ def run(folder):
             return
         try:
             args = json.load(sys.stdin)
+            meta = json.loads((folder / "meta").read_text())
+            if meta.get("archive_owned") and meta.get("session"):
+                state = archive.set_archived(meta["session"], False)
+                if state.get("status") != "success":
+                    raise RuntimeError("Session restoration failed")
             rc = execute(args, folder)
             with (folder / "events").open(errors="replace") as f:
                 report = summarize(f)
@@ -157,6 +177,11 @@ def run(folder):
                 report["error"] = "Incomplete CLI output. Inspect local job events."
         except Exception as exc:  # noqa: BLE001 - isolate job and RPC failures
             report = {"status": "failed", "error": type(exc).__name__}
+        # Persist execution outcome before session maintenance.
+        (folder / "execution").write_text(json.dumps(report))
+        if report.get("status") == "completed" and report.get("session"):
+            if meta.get("archive_owned"):
+                report["archive"] = archive.set_archived(report["session"], True)
         (folder / "tmp").write_text(json.dumps(report))
         (folder / "tmp").replace(folder / "result")
 
@@ -231,6 +256,8 @@ def local_call(name, a):
             json.dumps(
                 {
                     **extra,
+                    "archive_owned": owns_session(a.get("session")),
+                    "session": a.get("session"),
                     "backend": backend,
                     "started": time.time(),
                     "cwd": str(cwd),
@@ -282,7 +309,7 @@ def serve():
                 res = {
                     "protocolVersion": p["protocolVersion"],
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "opencode-worker", "version": "0.7.0"},
+                    "serverInfo": {"name": "opencode-worker", "version": "0.8.0"},
                 }
             elif method == "tools/list":
                 res = {
@@ -318,8 +345,7 @@ def serve():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 1 or sys.argv[1:] == ["--rpc"]:
-        control.configure()
+    control.configure()
     if sys.argv[1:] == ["--rpc"]:
         control.single(local_call)
     elif len(sys.argv) == 2:

@@ -18,3 +18,5 @@ For authorized cross-host development from a local clean Git root, set sync true
 Sync automatically reuses the last Git tree. Check sync_mode and pack_bytes for transfer diagnostics. A fallback is safe only on explicit pre-launch cache miss. Never replay an uncertain submission.
 
 Check snapshot_reused and cleanup on sync responses. Reused snapshots share Git metadata. Avoid commits and cross-worktree operations. Automatic cleanup only targets old clean synchronized copies. Never force-remove pending work.
+
+Successful worker-owned sessions archive automatically. Inspect archive.status in results. Resume using the returned session as usual. External and legacy sessions retain their archive state.
