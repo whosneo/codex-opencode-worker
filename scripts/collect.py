@@ -134,6 +134,8 @@ def _compact(item, data):
         model=data.get("model") if isinstance(data.get("model"), str) else None,
         tokens=_tokens(data.get("tokens")),
     )
+    if verified and isinstance(data.get("verified_sha256"), str):
+        record["verified_sha256"] = data["verified_sha256"]
     return record
 
 

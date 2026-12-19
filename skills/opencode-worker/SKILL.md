@@ -24,3 +24,7 @@ Sync automatically reuses the last Git tree. Check sync_mode and pack_bytes for 
 Check snapshot_reused and cleanup on sync responses. Reused snapshots share Git metadata. Avoid commits and cross-worktree operations. Automatic cleanup only targets old clean synchronized copies. Resume sync work before cleanup removes its worktree; never force-remove pending work.
 
 Successful worker-owned sessions archive automatically. Inspect archive.status in results. For non-sync jobs, resume using the returned session as usual. External and legacy sessions retain their archive state.
+
+To verify combined remote changes, call integrate locally with ids, the fresh gather sha256 and a trusted verify argv. Optional verify_timeout and max_repairs follow delegate limits. Default to zero repairs. Collect the returned local job, inspect its final review diff against verified_sha256 and check the repair changes. Only after acceptance call integrate with id and apply_sha256. Do not use review or gather to apply the integrated result. Untracked dependencies are absent from the new worktree. Treat tests as code execution.
+
+Only when explicitly authorized to reclaim saved remote work, call gather with ids, saved_commit (full reachable commit ID) and saved_sha256 (original combined digest). A matching commit tree and unchanged remote patches are required. This schedules eligibility for a later sweep after at least seven days. Never infer permission from tests or application alone.

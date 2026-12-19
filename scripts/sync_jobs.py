@@ -198,6 +198,15 @@ def _mode(args):
 
 
 def _fetch(ids, records, cwd, base, verification=None):
+    parts = exports(ids, records, verification)
+    patches = [p for p in parts if p]
+    patch = merge.combine(cwd, base, patches) if patches else b""
+    if len(patch) > LIMIT:
+        raise ValueError("Patch exceeds 32 MiB")
+    return patch
+
+
+def exports(ids, records, verification=None):
     patches = []
     for job, record in zip(ids, records):
         request = {"id": job}
@@ -211,12 +220,8 @@ def _fetch(ids, records, cwd, base, verification=None):
         if not isinstance(data, str) or len(data) > 4 * ((LIMIT + 2) // 3):
             raise ValueError("Invalid patch export")
         patch = base64.b64decode(data, validate=True)
-        if patch:
-            patches.append(patch)
-    patch = merge.combine(cwd, base, patches) if patches else b""
-    if len(patch) > LIMIT:
-        raise ValueError("Patch exceeds 32 MiB")
-    return patch
+        patches.append(patch)
+    return patches
 
 
 def _resolve(args, ids, records, cwd, base, verification=None):

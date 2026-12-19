@@ -15,6 +15,7 @@ from pathlib import Path
 
 import control
 import archive
+import isolate
 import repair
 import verify
 from lifecycle import execute
@@ -167,8 +168,22 @@ TOOLS.extend(
                 "cache_sha256": STR,
                 "reviewer": {"type": "string", "description": "Independent local or SSH host. Pass only ids, reviewer and review_sha256."},
                 "review_sha256": STR,
+                "saved_commit": {"type": "string", "description": "With ids and saved_sha256 only: authorize deferred cleanup of exact results saved in this full commit."},
+                "saved_sha256": STR,
             },
             ["ids"],
+        ),
+        (
+            "integrate",
+            "Verify a combined patch on a fresh isolated worktree, or apply a verified integration by id and apply_sha256.",
+            {
+                "ids": {"type": "array", "items": STR, "minItems": 1, "maxItems": 4},
+                "sha256": STR,
+                **{k: TOOLS[0][2][k] for k in ("verify", "verify_timeout", "max_repairs")},
+                "id": STR,
+                "apply_sha256": STR,
+            },
+            [],
         ),
         ("hosts", "List local and allowed SSH targets.", {}, []),
         (
@@ -204,6 +219,32 @@ def job_dir(job):
     if not folder.is_dir() or folder.is_symlink():
         raise ValueError("Unknown job")
     return folder
+
+
+def integration_info(value):
+    if not isinstance(value, dict) or set(value) != {"ids", "base", "sha256"}:
+        raise ValueError("Invalid integration metadata")
+    ids = value["ids"]
+    if (
+        not isinstance(ids, list)
+        or not 1 <= len(ids) <= 4
+        or any(not isinstance(job, str) or not job for job in ids)
+        or len(set(ids)) != len(ids)
+    ):
+        raise ValueError("Invalid integration IDs")
+    base = value["base"]
+    if not isinstance(base, str) or not re.fullmatch(
+        r"[0-9a-f]{40}|[0-9a-f]{64}", base
+    ):
+        raise ValueError("Invalid integration baseline")
+    digest = value["sha256"]
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Invalid integration digest")
+    return {"ids": list(ids), "base": base, "sha256": digest}
+
+
+def patch_sha256(meta):
+    return hashlib.sha256(isolate.diff(meta["worktree"], meta["base"])).hexdigest()
 
 
 def owns_session(session):
@@ -342,27 +383,24 @@ def round_report(rc, summary):
     return report
 
 
-def repair_command(meta, session, task):
-    choice = meta.get("model")
+def repair_command(meta, session, task, *, fresh_flash=False):
+    choice = "flash" if fresh_flash else meta.get("model")
     if choice not in MODELS:
         raise ValueError("Unknown model")
     model = MODELS[choice]
     backend = meta.get("backend", "cli")
     if backend == "sdk":
-        return control.sdk_args(model, {"session": session, "task": task})
+        payload = {"task": task}
+        if session is not None:
+            payload["session"] = session
+        return control.sdk_args(model, payload)
     if backend != "cli":
         raise ValueError("Invalid backend")
-    return [
-        BIN,
-        "run",
-        "--format",
-        "json",
-        "--model",
-        model,
-        "--session",
-        session,
-        task,
-    ]
+    args = [BIN, "run", "--format", "json", "--model", model]
+    if session is not None:
+        args.extend(["--session", session])
+    args.append(task)
+    return args
 
 
 def run(folder):
@@ -383,25 +421,70 @@ def run(folder):
                 state = archive.set_archived(meta["session"], False)
                 if state.get("status") != "success":
                     raise RuntimeError("Session restoration failed")
-            rc = execute(args, folder)
-            report = round_report(rc, summarize_round(folder))
+            integration = meta.get("integration")
+            if integration is not None:
+                integration = integration_info(integration)
+                if not isinstance(meta.get("worktree"), str) or not isinstance(
+                    meta.get("base"), str
+                ):
+                    raise ValueError("Integration requires an isolated worktree")
+                if not isinstance(meta.get("verify"), list):
+                    raise ValueError("Integration requires verify")
+                report = {"status": "completed", "exit": 0}
+            else:
+                rc = execute(args, folder)
+                report = round_report(rc, summarize_round(folder))
             if isinstance(meta.get("model"), str):
                 report["model"] = meta["model"]
             configured = meta.get("verify")
             if isinstance(configured, list):
-                limit = repair.max_repairs(meta.get("max_repairs", 0)) if meta.get("archive_owned") else 0
+                if integration is not None:
+                    limit = repair.max_repairs(meta.get("max_repairs", 0))
+                else:
+                    limit = repair.max_repairs(meta.get("max_repairs", 0)) if meta.get("archive_owned") else 0
                 repairs = 0
+                first_verify = True
                 while True:
+                    checked_digest = None
                     if report["status"] == "completed":
                         # Start a fresh liveness window for the verification phase.
                         os.utime(folder, None)
-                        evidence = verify.run(
-                            configured,
-                            meta.get("worktree") or meta["cwd"],
-                            folder,
-                            meta.get("verify_timeout", verify.DEFAULT_TIMEOUT),
-                            capture=repairs < limit,
-                        )
+                        if integration is not None:
+                            before = patch_sha256(meta)
+                            if first_verify and before != integration["sha256"]:
+                                evidence = {
+                                    "status": "failed",
+                                    "exit": None,
+                                    "duration_ms": 0,
+                                    "error": "Integration patch changed",
+                                }
+                            else:
+                                evidence = verify.run(
+                                    configured,
+                                    meta.get("worktree") or meta["cwd"],
+                                    folder,
+                                    meta.get("verify_timeout", verify.DEFAULT_TIMEOUT),
+                                    capture=repairs < limit,
+                                )
+                                after = patch_sha256(meta)
+                                if after != before:
+                                    evidence = {
+                                        "status": "failed",
+                                        "exit": None,
+                                        "duration_ms": evidence.get("duration_ms", 0),
+                                        "error": "Integration patch changed during verification",
+                                    }
+                                else:
+                                    checked_digest = after
+                            first_verify = False
+                        else:
+                            evidence = verify.run(
+                                configured,
+                                meta.get("worktree") or meta["cwd"],
+                                folder,
+                                meta.get("verify_timeout", verify.DEFAULT_TIMEOUT),
+                                capture=repairs < limit,
+                            )
                     else:
                         evidence = {
                             "status": "skipped",
@@ -424,6 +507,12 @@ def run(folder):
                     (folder / "verification").write_text(json.dumps(clean))
                     report["verification"] = clean
                     if report["status"] != "completed" or clean.get("status") == "passed":
+                        if (
+                            integration is not None
+                            and report["status"] == "completed"
+                            and clean.get("status") == "passed"
+                        ):
+                            report["verified_sha256"] = checked_digest
                         break
                     status = clean.get("status")
                     if status == "timeout":
@@ -436,7 +525,10 @@ def run(folder):
                         report["exit"] = None
                         break
                     report["status"] = "failed"
-                    report["error"] = report.get("error") or "Verification failed"
+                    if integration is not None and clean.get("error"):
+                        report["error"] = report.get("error") or clean["error"]
+                    else:
+                        report["error"] = report.get("error") or "Verification failed"
                     exit_code = clean.get("exit")
                     normal_failure = (
                         status == "failed"
@@ -445,11 +537,12 @@ def run(folder):
                         and exit_code > 0
                     )
                     session = report.get("session") or meta.get("session")
-                    can_repair = (
-                        normal_failure
-                        and repairs < limit
-                        and isinstance(session, str)
-                        and bool(re.fullmatch(r"ses_[a-zA-Z0-9_-]+", session))
+                    fresh = integration is not None and repairs == 0
+                    if fresh:
+                        session = None
+                    can_repair = normal_failure and repairs < limit and (
+                        fresh or (isinstance(session, str)
+                                  and re.fullmatch(r"ses_[a-zA-Z0-9_-]+", session))
                     )
                     if not can_repair:
                         break
@@ -462,7 +555,12 @@ def run(folder):
                     os.utime(folder, None)
                     try:
                         prompt = repair.prompt(repairs, limit, exit_code, feedback)
-                        command = repair_command(meta, session, prompt)
+                        command = repair_command(
+                            meta,
+                            session,
+                            prompt,
+                            fresh_flash=integration is not None,
+                        )
                         events = folder / "events"
                         if events.is_file():
                             try:
@@ -486,6 +584,8 @@ def run(folder):
                         (folder / "verification").write_text(json.dumps(skipped))
                         report["verification"] = skipped
                         break
+                    if integration is not None:
+                        report["model"] = "flash"
                     report["tokens"] = repair.add_tokens(
                         report.get("tokens"), next_report.get("tokens")
                     )
@@ -542,6 +642,12 @@ def local_call(name, a):
         return control.sync_jobs.export(job_dir(a["id"]), a.get("evidence", False))
     if name == "review":
         return control.review(job_dir(a["id"]), a)
+    if name == "integrate":
+        import integration
+
+        if "apply_sha256" in a:
+            return integration.apply(a, job_dir(a["id"]))
+        return integration.start(a, local_call)
     if name == "usage":
         return usage(ROOT, a.get("day"), a.get("cwd"))
     if name == "models":
@@ -550,6 +656,17 @@ def local_call(name, a):
         ).splitlines()
         return {k: v for k, v in MODELS.items() if v in visible}
     if name == "delegate":
+        integration = None
+        if "_integration" in a:
+            if any(k in a for k in ("_resume_job", "resume", "retry", "session")):
+                raise ValueError("Integration requires a fresh isolated task")
+            integration = integration_info(a["_integration"])
+            if a.get("isolate") is not True:
+                raise ValueError("Integration requires isolate")
+            if "_review_patch" not in a:
+                raise ValueError("Integration requires a review patch")
+            if "task" not in a:
+                a = dict(a, task="Verify merged integration patch")
         resume = None
         if "_resume_job" in a:
             if "retry" in a or "session" in a:
@@ -581,6 +698,8 @@ def local_call(name, a):
         if "verify_timeout" in a and command is None:
             raise ValueError("verify_timeout requires verify")
         timeout = verify.timeout(a.get("verify_timeout")) if command else None
+        if integration is not None and command is None:
+            raise ValueError("Integration requires verify")
         if "max_repairs" in a:
             if command is None:
                 raise ValueError("max_repairs requires verify")
@@ -589,6 +708,8 @@ def local_call(name, a):
             max_repairs = repair.DEFAULT_MAX_REPAIRS
         requested = a.get("model", "auto")
         choice = route(task, requested)
+        if integration is not None:
+            choice = "flash"
         failures = 0
         extra = {}
         if delivery:
@@ -603,6 +724,8 @@ def local_call(name, a):
             if resume["session"]:
                 cleaned["session"] = resume["session"]
             launch = dict(cleaned, task=task)
+        elif integration is not None:
+            launch = dict(a, task=task)
         else:
             if a.get("isolate") and ("retry" in a or "session" in a):
                 raise ValueError("New worktree requires a fresh session")
@@ -642,7 +765,14 @@ def local_call(name, a):
         folder.mkdir(parents=True)
         if launch.get("isolate"):
             extra = control.checkout(folder, cwd)
-            if "_review_patch" in launch:
+            if integration is not None:
+                if extra.get("base") != integration["base"]:
+                    raise ValueError("Integration checkout baseline changed")
+                import peer
+
+                peer.prepare(extra["worktree"], launch["_review_patch"])
+                extra["integration"] = integration
+            elif "_review_patch" in launch:
                 import peer
                 peer.prepare(extra["worktree"], launch["_review_patch"])
                 extra["peer_review"] = True
@@ -708,7 +838,7 @@ def serve():
                 res = {
                     "protocolVersion": p["protocolVersion"],
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "opencode-worker", "version": "0.11.0"},
+                    "serverInfo": {"name": "opencode-worker", "version": "0.12.0"},
                 }
             elif method == "tools/list":
                 res = {

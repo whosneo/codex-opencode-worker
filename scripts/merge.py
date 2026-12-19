@@ -74,6 +74,13 @@ def combine(cwd, base, patches):
     """Combine 1-4 binary diffs against base on a temporary index."""
     cwd = _root(cwd)
     _check_head(cwd, base)
+    return combine_at(cwd, base, patches)
+
+
+def combine_at(cwd, base, patches):
+    """Also used to confirm saved results against an earlier base."""
+    if not isinstance(base, str) or not _SHA.fullmatch(base):
+        raise ValueError("Invalid base")
     if isinstance(patches, (bytes, bytearray, str)):
         raise ValueError("patches must be 1 to 4 bytes objects")
     try:

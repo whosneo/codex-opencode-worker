@@ -62,7 +62,9 @@ def sweep(parent, worktrees, now=None):
             if not (wt / ".git").is_file() or (wt / ".git").is_symlink():
                 continue
             if not retention.clean(wt, base):
-                continue
+                import saved
+                if not saved.release(root, repo, wt, base, now - WEEK):
+                    continue
             proc = subprocess.run(
                 ["git", "-C", str(repo), "worktree", "remove", str(wt)],
                 capture_output=True, timeout=15,

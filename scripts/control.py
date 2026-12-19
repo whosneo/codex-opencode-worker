@@ -1,5 +1,6 @@
 """Host dispatch and isolated change review."""
 
+import codecs
 import hashlib
 import json
 import os
@@ -28,7 +29,21 @@ def rpc(name, args, local):
     host = args.pop("host", "local")
     if name.startswith("_") or any(k.startswith("_") for k in args):
         raise ValueError("Internal RPC only")
+    if name == "integrate":
+        if host != "local":
+            raise ValueError("Integration requires the coordinator")
+        if "id" in args or "apply_sha256" in args:
+            if set(args) != {"id", "apply_sha256"}:
+                raise ValueError("Apply requires only id and apply_sha256")
+        elif not {"ids", "sha256", "verify"} <= args.keys() or set(args) - {
+            "ids", "sha256", "verify", "verify_timeout", "max_repairs"
+        }:
+            raise ValueError("Expected ids, sha256 and verify for integration")
+        return local(name, args)
     if name == "gather":
+        if "saved_commit" in args or "saved_sha256" in args:
+            import saved
+            return saved.confirm(args)
         if "reviewer" in args:
             import peer
             if set(args) != {"ids", "reviewer", "review_sha256"}:
@@ -77,9 +92,13 @@ def single(local):
             "parallel",
             "hosts",
             "collect",
+            "integrate",
         ):
             raise ValueError("Nested forwarding disabled")
-        if request["name"] == "_sync":
+        if request["name"] == "_saved":
+            import saved
+            data = saved.mark(request["args"])
+        elif request["name"] == "_sync":
             data = sync_jobs.start(request["args"], local)
         else:
             data = local(request["name"], request["args"])
@@ -111,6 +130,8 @@ def checkout(folder, cwd):
 
 def review(folder, args):
     meta = json.loads((folder / "meta").read_text())
+    if meta.get("integration") and "apply_sha256" in args:
+        raise ValueError("Use integrate to apply verified changes")
     if meta.get("peer_review") and "apply_sha256" in args:
         raise ValueError("Review copies cannot be applied")
     if "worktree" not in meta or not (folder / "result").is_file():
@@ -124,9 +145,12 @@ def review(folder, args):
         offset = args.get("offset", 0)
         if not isinstance(offset, int) or offset < 0:
             raise ValueError("Invalid offset")
-        info["diff"] = patch[offset : offset + 4000].decode(errors="replace")
-        if offset + 4000 < len(patch):
-            info["next"] = offset + 4000
+        page = patch[offset : offset + 4000]
+        info["diff"], size = codecs.utf_8_decode(
+            page, "replace", offset + len(page) >= len(patch)
+        )
+        if offset + size < len(patch):
+            info["next"] = offset + size
         return info
     if args["apply_sha256"] != digest or not patch:
         raise ValueError("Patch empty or changed; review again")

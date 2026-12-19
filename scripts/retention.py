@@ -103,7 +103,7 @@ def _reflogs_ok(logs, base):
     return True
 
 
-def _clean(repo, base):
+def _clean(repo, base, *, allow_changes=False):
     if not isinstance(base, str) or not _SHA.fullmatch(base):
         return False
     repo = _path(repo)
@@ -126,18 +126,24 @@ def _clean(repo, base):
     result = _git(repo, "stash", "list", env=env)
     if result.returncode or result.stdout:
         return False
-    result = _git(
-        repo,
-        "status",
-        "--porcelain=v1",
-        "--untracked-files=all",
-        "--ignored",
-        "--ignore-submodules=none",
-        env=env,
-    )
-    if result.returncode or result.stdout:
+    flags = _git(repo, "ls-files", "-v", "-z", env=env)
+    if flags.returncode or any(row and not row.startswith(b"H ") for row in flags.stdout.split(b"\0")):
         return False
+    if not allow_changes:
+        result = _git(
+            repo,
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignored",
+            "--ignore-submodules=none",
+            env=env,
+        )
+        if result.returncode or result.stdout:
+            return False
     gitdir = _dir(repo, "--absolute-git-dir", env)
+    if os.path.lexists(str(gitdir / "locked")):
+        return False
     common = _dir(repo, "--git-common-dir", env)
     for directory in (gitdir, common):
         if any(os.path.lexists(str(directory / name)) for name in _MARKERS):
