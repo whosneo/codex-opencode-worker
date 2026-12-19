@@ -51,7 +51,7 @@ def job(task, **kw):
 
 rpc("initialize", protocolVersion="2025-06-18")
 tools = {tool["name"] for tool in rpc("tools/list")["tools"]}
-assert "integrate" in tools and len(tools) == 11
+assert "integrate" in tools and "jobs" in tools and len(tools) == 12
 assert set(call("models")) == {"flash", "pro"}
 if "--live" in sys.argv:
     with tempfile.TemporaryDirectory() as d:

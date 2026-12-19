@@ -18,7 +18,7 @@ import archive
 import isolate
 import repair
 import verify
-from lifecycle import execute
+from lifecycle import INTERRUPTED_AFTER, execute
 from policy import route, usage
 from summary import summarize
 
@@ -74,7 +74,7 @@ TOOLS = [
             },
             "resume": {
                 "type": "string",
-                "description": "Sync job ID to resume in its original isolated worktree and session",
+                "description": "Local isolated or synchronized job ID to continue with a new task. For sync, use the original host, cwd and sync=true.",
             },
         },
         ["cwd", "task"],
@@ -93,8 +93,8 @@ TOOLS = [
     ),
     (
         "usage",
-        "Token totals by model on this host. Optional local day YYYY-MM-DD and absolute cwd.",
-        {"day": STR, "cwd": STR},
+        "Token totals by model for day and cwd. Set mcp=true for daily tool counts and response bytes on this host instead.",
+        {"day": STR, "cwd": STR, "mcp": {"type": "boolean"}},
         [],
     ),
     ("models", "List visible allowed Go models.", {}, []),
@@ -148,6 +148,18 @@ for _, _, props, _ in TOOLS:
     }
 TOOLS.extend(
     [
+        (
+            "jobs",
+            "Read compact task history and totals. Use host=all for per-host pages. Project maps a coordinator path to synced jobs, cwd filters one execution host.",
+            {
+                "host": STR, "project": STR, "cwd": STR, "day": STR, "status": STR,
+                "pending": {"type": "boolean", "description": "Retained worktrees for inspection; not proof of unmerged changes"},
+                "archive_failed": {"type": "boolean"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "offset": {"type": "integer", "minimum": 0},
+            },
+            [],
+        ),
         (
             "gather",
             "Inspect synced changes, request independent review by review_sha256, or apply a freshly checked full patch.",
@@ -297,6 +309,21 @@ def _common_dir(path):
     return common.resolve()
 
 
+def _require_inactive(folder, directory):
+    key = hashlib.sha256(os.fsencode(os.path.realpath(str(directory)))).hexdigest()
+    path = folder.parent / (key + ".lock")
+    try:
+        lock = path.open("r")
+    except FileNotFoundError:
+        return
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("Original directory lock is active") from None
+        fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 def resume_target(a):
     job = a["_resume_job"]
     if not isinstance(job, str):
@@ -305,19 +332,26 @@ def resume_target(a):
     meta = json.loads((folder / "meta").read_text())
     if not isinstance(meta, dict):
         raise ValueError("Invalid original job")
+    marker = folder / "successor"
+    if marker.exists():
+        raise ValueError("Use successor job " + marker.read_text())
+    if meta.get("peer_review") or meta.get("integration") is not None:
+        raise ValueError("Peer review and integration jobs cannot be resumed")
     result_path = folder / "result"
-    if not result_path.is_file():
-        raise ValueError("Original job is not finished")
-    try:
-        prior = json.loads(result_path.read_text())
-    except (OSError, ValueError):
-        raise ValueError("Original job is not finished")
-    if (
-        not isinstance(prior, dict)
-        or not isinstance(prior.get("status"), str)
-        or not prior["status"].strip()
-        or prior["status"] in ("running", "busy", "cancelling")
-    ):
+    prior = None
+    if result_path.is_file():
+        try:
+            prior = json.loads(result_path.read_text())
+        except (OSError, ValueError):
+            raise ValueError("Original job is not finished")
+        if (
+            not isinstance(prior, dict)
+            or not isinstance(prior.get("status"), str)
+            or not prior["status"].strip()
+            or prior["status"] in ("running", "busy", "cancelling")
+        ):
+            raise ValueError("Original job is not finished")
+    elif time.time() - folder.stat().st_mtime <= INTERRUPTED_AFTER:
         raise ValueError("Original job is not finished")
     if not all(isinstance(meta.get(k), str) for k in ("cwd", "worktree", "base")):
         raise ValueError("Resume requires an isolated job")
@@ -350,19 +384,27 @@ def resume_target(a):
             raise ValueError(message)
     if _git(repo, "cat-file", "-e", base + "^{commit}").returncode:
         raise ValueError("Original baseline unavailable")
-    session = prior.get("session")
-    if session is None:
-        session = meta.get("session")
+    _require_inactive(folder, worktree)
+    if prior is None:
+        session = None
+    else:
+        session = prior.get("session")
+        if session is None:
+            session = meta.get("session")
     if session is not None and (
         not isinstance(session, str)
         or not re.fullmatch(r"ses_[a-zA-Z0-9_-]+", session)
     ):
         raise ValueError("Invalid original session")
+    sync_job = repo.parent == folder.parent / "sources" and repo.name.startswith(
+        "snapshot-"
+    )
     return {
         "cwd": meta["cwd"],
         "worktree": meta["worktree"],
         "base": base,
         "session": session,
+        "sync": sync_job,
     }
 
 
@@ -648,7 +690,17 @@ def local_call(name, a):
         if "apply_sha256" in a:
             return integration.apply(a, job_dir(a["id"]))
         return integration.start(a, local_call)
+    if name == "jobs":
+        import job_list
+        return job_list.query(ROOT, a)
     if name == "usage":
+        if not isinstance(a.get("mcp", False), bool):
+            raise ValueError("mcp must be boolean")
+        if a.get("mcp"):
+            if "cwd" in a:
+                raise ValueError("MCP counters are host-wide")
+            import metrics
+            return metrics.read(ROOT, a.get("day"))
         return usage(ROOT, a.get("day"), a.get("cwd"))
     if name == "models":
         visible = subprocess.check_output(
@@ -668,6 +720,8 @@ def local_call(name, a):
             if "task" not in a:
                 a = dict(a, task="Verify merged integration patch")
         resume = None
+        resume_of = None
+        retry_of = None
         if "_resume_job" in a:
             if "retry" in a or "session" in a:
                 raise ValueError("Resume derives the session from the original job")
@@ -676,6 +730,9 @@ def local_call(name, a):
             if "worktree" in a or "base" in a:
                 raise ValueError("Resume derives the worktree from the original job")
             resume = resume_target(a)
+            if resume["sync"] and a.get("isolate") is not False:
+                raise ValueError("Sync job requires sync resume")
+            resume_of = a["_resume_job"]
             cwd = Path(resume["cwd"])
         else:
             if "resume" in a:
@@ -734,8 +791,14 @@ def local_call(name, a):
                     raise ValueError("Use either retry or session")
                 prev = job_dir(a["retry"])
                 meta = json.loads((prev / "meta").read_text())
+                marker = prev / "successor"
+                if marker.exists():
+                    raise ValueError("Use successor job " + marker.read_text())
+                if meta.get("cwd") != str(cwd):
+                    raise ValueError("Retry requires a failed job in this project")
+                _require_inactive(prev, cwd)
                 prior = call("result", {"id": prev.name, "wait": 0})
-                if meta["cwd"] != str(cwd) or prior["status"] not in (
+                if prior["status"] not in (
                     "failed",
                     "timeout",
                     "interrupted",
@@ -746,6 +809,7 @@ def local_call(name, a):
                         "Inspect isolated changes and start a fresh isolated job"
                     )
                 failures = meta.get("failures", 0) + 1
+                retry_of = prev.name
                 if prior.get("session") and prior["status"] == "failed":
                     a = dict(a, session=prior["session"])
             launch = dict(a, task=task)
@@ -794,6 +858,10 @@ def local_call(name, a):
             )
         if delivery:
             recorded["delivery"] = True
+        if resume_of is not None:
+            recorded["resume_of"] = resume_of
+        if retry_of is not None:
+            recorded["retry_of"] = retry_of
         (folder / "meta").write_text(json.dumps(recorded))
         p = subprocess.Popen(
             [sys.executable, "-B", str(Path(__file__).resolve()), str(folder)],
@@ -811,13 +879,13 @@ def local_call(name, a):
         raise ValueError("Unknown tool")
     folder = job_dir(a["id"])
     if name == "cancel" and not (folder / "result").exists():
-        if time.time() - folder.stat().st_mtime > 1850:
+        if time.time() - folder.stat().st_mtime > INTERRUPTED_AFTER:
             return {"status": "interrupted"}
         (folder / "cancel").touch(exist_ok=True)
         return {"status": "cancelling"}
     end = time.monotonic() + max(0, min(25, a.get("wait", 20)))
     while not (folder / "result").exists():
-        if time.time() - folder.stat().st_mtime > 1850:
+        if time.time() - folder.stat().st_mtime > INTERRUPTED_AFTER:
             return {"status": "interrupted"}
         if time.monotonic() >= end:
             return {"status": "running"}
@@ -828,6 +896,7 @@ def local_call(name, a):
 def serve():
     for line in sys.stdin:
         msg = {}
+        tool = data = None
         try:
             msg = json.loads(line)
             if "id" not in msg:
@@ -838,7 +907,7 @@ def serve():
                 res = {
                     "protocolVersion": p["protocolVersion"],
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "opencode-worker", "version": "0.12.0"},
+                    "serverInfo": {"name": "opencode-worker", "version": "0.13.0"},
                 }
             elif method == "tools/list":
                 res = {
@@ -857,7 +926,8 @@ def serve():
                     ]
                 }
             elif method == "tools/call":
-                data = call(p["name"], p.get("arguments", {}))
+                tool = p["name"]
+                data = call(tool, p.get("arguments", {}))
                 res = {
                     "content": [
                         {"type": "text", "text": json.dumps(data, ensure_ascii=False)}
@@ -870,7 +940,14 @@ def serve():
             reply = {"result": res}
         except Exception as exc:  # noqa: BLE001 - isolate job and RPC failures
             reply = {"error": {"code": -32602, "message": str(exc)[:250]}}
-        print(json.dumps(dict(reply, jsonrpc="2.0", id=msg.get("id"))), flush=True)
+        line = json.dumps(dict(reply, jsonrpc="2.0", id=msg.get("id")))
+        print(line, flush=True)
+        if tool is not None:
+            try:
+                import metrics
+                metrics.record(ROOT, tool, data, len(line.encode("utf-8")) + 1, error="error" in reply)
+            except Exception:
+                pass  # Metrics never change a tool's result.
 
 
 if __name__ == "__main__":

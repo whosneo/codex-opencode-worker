@@ -1,6 +1,7 @@
 """Host dispatch and isolated change review."""
 
 import codecs
+import fcntl
 import hashlib
 import json
 import os
@@ -29,6 +30,9 @@ def rpc(name, args, local):
     host = args.pop("host", "local")
     if name.startswith("_") or any(k.startswith("_") for k in args):
         raise ValueError("Internal RPC only")
+    if name == "jobs":
+        import dashboard
+        return dashboard.query(host, args, local)
     if name == "integrate":
         if host != "local":
             raise ValueError("Integration requires the coordinator")
@@ -57,7 +61,9 @@ def rpc(name, args, local):
         if not isinstance(sync, bool):
             raise ValueError("sync must be boolean")
         if "resume" in args and not sync:
-            raise ValueError("Resume requires sync")
+            if host != "local" or "cwd" not in args or not callable(local):
+                raise ValueError("Use sync for remote resumption")
+            return resume_local(args, local)
         if sync:
             return sync_jobs.submit(host, args)
     if name == "hosts":
@@ -83,6 +89,25 @@ def rpc(name, args, local):
     return data
 
 
+def resume_local(args, local):
+    prior = args.pop("resume")
+    folder = sync_jobs.RECEIPTS.parent / sync_jobs.receipt(prior).name
+    if not folder.is_dir() or folder.is_symlink():
+        raise ValueError("Unknown job")
+    # Lock metadata, not the directory mtime used to detect an interruption.
+    with (folder / "meta").open("r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        meta = json.load(lock)
+        if Path(meta["cwd"]).parent == folder.parent / "sources":
+            raise ValueError("Use sync to resume a synchronized task")
+        marker = folder / "successor"
+        if marker.exists():
+            raise ValueError("Use the successor job")
+        job = local("delegate", dict(args, _resume_job=prior, isolate=False))
+        marker.write_text(job["id"])
+        return dict(job, host="local")
+
+
 def single(local):
     import sys
 
@@ -95,6 +120,8 @@ def single(local):
             "integrate",
         ):
             raise ValueError("Nested forwarding disabled")
+        if request["name"] == "jobs" and {"cwd", "_project_ids"} <= request["args"].keys():
+            raise ValueError("Ambiguous job query")
         if request["name"] == "_saved":
             import saved
             data = saved.mark(request["args"])
@@ -130,6 +157,8 @@ def checkout(folder, cwd):
 
 def review(folder, args):
     meta = json.loads((folder / "meta").read_text())
+    if (folder / "successor").exists():
+        raise ValueError("Review the successor job")
     if meta.get("integration") and "apply_sha256" in args:
         raise ValueError("Use integrate to apply verified changes")
     if meta.get("peer_review") and "apply_sha256" in args:

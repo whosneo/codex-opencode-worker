@@ -94,7 +94,7 @@ class IntegrateDispatchAndSchemaTest(unittest.TestCase):
 
     def test_mcp_integrate_schema(self):
         tools = {name: (desc, props, req) for name, desc, props, req in worker.TOOLS}
-        self.assertEqual(len(worker.TOOLS), 11)
+        self.assertIn("jobs", tools)
         self.assertIn("integrate", tools)
         desc, props, req = tools["integrate"]
         self.assertIn("apply_sha256", desc)

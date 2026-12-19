@@ -6,6 +6,7 @@ import subprocess
 import time
 from pathlib import Path
 
+INTERRUPTED_AFTER = 1850
 POLL = 0.25
 GRACE = 2.0
 

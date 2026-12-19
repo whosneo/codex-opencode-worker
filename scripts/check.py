@@ -60,6 +60,7 @@ try:
             "review",
             "hosts",
             "parallel",
+            "jobs",
             "gather",
             "integrate",
             "collect",
