@@ -22,7 +22,7 @@ python3 -B scripts/check.py
 | 工具 | 参数和行为 |
 |---|---|
 | models | 查询主机可见的 Go Flash 和 Pro |
-| delegate | 传绝对路径 cwd、任务 task，返回任务 id 和实际选择的模型。model 默认 auto 且始终使用 Flash，显式 pro 兼容；可选 delivery（完整交付模式）、verify（argv 数组）和 verify_timeout（秒，默认 120，最大 600） |
+| delegate | 传绝对路径 cwd、任务 task，返回任务 id 和实际选择的模型。model 默认 auto 且始终使用 Flash，显式 pro 兼容；可选 delivery（完整交付模式）、verify（argv 数组）、verify_timeout（秒，默认 120，最大 600）和 max_repairs（整数 0 至 2，默认 0） |
 | result | 传 id 和可选 wait（0 至 25 秒）。running 时继续查询。最终返回最多 1500 字符回答、session、工具次数、Token 明细、model_status 和可选 verification 证据 |
 | collect | 传 1 至 16 项 jobs（每项 id 和可选 host）、可选 wait（0 至 25 秒）与 known（上次 states）。返回紧凑状态、交付摘要和 states，known 匹配的未变化项不重复返回 |
 | cancel | 传 id 请求停止本任务的 CLI 进程组，随后用 result 确认终态。已写文件不会回滚，需另核实共享服务中是否有残留执行 |
@@ -34,7 +34,7 @@ python3 -B scripts/check.py
 
 ## 运行边界
 
-每个真实目录同时允许一项工作，冲突返回 busy。单次 CLI 限时 30 分钟。工作目录不提供安全隔离。只委派获准交给 Go 的内容。主模型限制在 opencode-go/deepseek-v4.1-flash 和 opencode-go/deepseek-v4-pro。服务商超额扣费和 OpenCode 内部行为仍受各自配置控制。
+每个真实目录同时允许一项工作，冲突返回 busy。单次 CLI 限时 30 分钟。工作目录不提供安全隔离。摘要、补丁和提示不保证脱敏；只委派获准交给 Go 的内容，勿传敏感数据。主模型限制在 opencode-go/deepseek-v4.1-flash 和 opencode-go/deepseek-v4-pro。服务商超额扣费和 OpenCode 内部行为仍受各自配置控制。
 
 任务文件保存在 ~/.local/state/opencode-worker-v2/ 下。events 可能包含代码和命令结果，默认保留，清理会影响统计。取消或超时后核实实际修改再继续。卸载时运行 `codex mcp remove opencode-worker` 并移除安装脚本创建的技能链接。
 
@@ -45,7 +45,7 @@ python3 -B scripts/check.py
 主机配置位于各自的 `~/.config/opencode-worker/settings.json`。例如调度端可以写入 `{"hosts":"build-a,build-b"}`，执行端可设置 `node` 为 Node 可执行文件绝对路径。环境变量 OPENCODE_WORKER_HOSTS、OPENCODE_WORKER_NODE 优先。重开 MCP 服务使配置生效。远端需要已信任、免交互的 SSH 连接和同版本项目，默认不允许远程调度。
 
 1. 调用 `hosts` 查看目标。在 `models`、`delegate`、`result`、`cancel`、`usage` 和 `review` 中使用同一个 host。路径、状态、凭据、补丁及用量都属于目标主机。SSH 异常后先核实是否已启动，避免重复委派。
-2. 单任务传 `isolate: true`，或用 `parallel` 传入一至四项 tasks。每项提供 cwd 和 task，可选 host、model 和 backend。并行提交按输入顺序返回句柄或错误，强制隔离，不接受 session 和 retry。每个 Git 根目录需要已有提交且受跟踪文件干净。基于 HEAD 创建独立工作树，原目录未跟踪文件不会复制。隔离工作树不是权限沙箱。
+2. 单任务传 `isolate: true`，或用 `parallel` 传入一至四项 tasks。每项提供 cwd 和 task，可选 host、model、backend 及 delegate 的 delivery、verify、verify_timeout、max_repairs、sync 参数。并行提交按输入顺序返回句柄或错误，强制隔离，不接受 session 和 retry。每个 Git 根目录需要已有提交且受跟踪文件干净。基于 HEAD 创建独立工作树，原目录未跟踪文件不会复制。隔离工作树不是权限或安全沙箱。
 3. 对每个句柄轮询 result。完成后用 `review` 传 id 查看变更，按 next 继续传 offset（字节）。摘要可能涉及源代码。核对所有变化和测试结果后，才可在同一主机显式传入 apply_sha256 应用该补丁。若补丁已变、原 HEAD 不符或原目录受跟踪文件有改动，将拒绝应用。此操作不提交。多份补丁需分别审查和处理冲突，可在返回的工作树中自行整合。
 4. 隔离任务保留工作树，位于 `~/.codex/worktrees/<任务ID>/<项目名>`。失败后直接检查工作树，需要继续时可对该路径发起普通任务。完成审查并妥善保存修改后用 git worktree remove 清理，避免强制删除。任务记录不会因此删除。
 
@@ -62,14 +62,14 @@ python3 -B scripts/check.py
 
 - 只在受信任的主机之间使用。每项自动同步干净 HEAD 的文件树，包括已提交的敏感文件。不会发送旧提交、未跟踪文件、本机 Git 配置或依赖缓存。子模块不支持，LFS 仅传 Git 中的指针。单次 pack 和单份返回补丁各限 32 MiB。分发前确认所有文件可交给目标主机和 Go。
 - 远端在 `~/.local/state/opencode-worker-v2/sources` 下新建独立仓库，创建临时根提交，再使用隔离工作树。返回的 source_base 是调度端 HEAD。首次完整传输，独立快照不持续跟踪本机变化。记录保留供排查，副本受下文清理规则约束，审查完成并保存成果后再清理对应工作树及副本。
-- 用各自的 host 和 id 查询 result。全部 completed 后在调度端调用 `gather`，例如 `{"ids":["任务ID一","任务ID二"]}`。一次选择同一目录和提交的 1 至 4 个同步任务。按顺序在临时索引试合并，按 next 传 offset 看完全部差异。冲突时分别查看单项，调整后重新汇总。普通 review 仍针对执行端。
-- 验收后用同一组 ids 和返回的 `apply_sha256` 再次调用 gather。重新拉取的合并补丁须与审查时一致，本机 HEAD 须未变且受跟踪文件干净。应用只写本机工作目录，不暂存、不提交。需要联网访问各执行端。请先审查新增文件、二进制文件及可执行脚本。
+- 用各自的 host 和 id 查询 result。全部 completed 后在调度端调用 `gather`，例如 `{"ids":["任务ID一","任务ID二"]}`。一次选择同一目录和提交的 1 至 4 个同步任务，按顺序在临时索引试合并。冲突时分别查看单项，调整后重新汇总。普通 review 仍针对执行端；gather 的筛选、分页、审查和应用模式见 0.11。
+- 审查与应用见 0.11；两者都需要联网访问各执行端，请先检查新增文件、二进制文件及可执行脚本。
 
 ## 增量同步（0.6）
 
 继续使用 `sync: true`。首次按目标主机和本机项目路径记录树摘要。后续仅传当前树相对上次树新增的 Git 对象，包括修改后的完整文件对象。删除和重命名由新树表示。同一提交也会返回独立的工作树。缓存只用于减少网络传输，不同源码树仍需重建快照。0.7 起按下述规则回收历史副本。
 
-任务句柄的 `sync_mode` 为 full、incremental 或 fallback，`pack_bytes` 统计本次发送的原始 Git 包字节数，含回退重发，不含 Base64 和 SSH 开销。本机缺少上次树时直接全量。远端在启动任务前明确报告缓存失效时最多回退一次，SSH 异常不重放。32 MiB 限制按每个网络包计算，回退时全量包也受此限制。
+任务句柄的 `sync_mode` 为 full、incremental、fallback 或 resume，`pack_bytes` 统计本次发送的原始 Git 包字节数，含回退重发，不含 Base64 和 SSH 开销。本机缺少上次树时直接全量。远端在启动任务前明确报告缓存失效时最多回退一次，SSH 异常不重放。32 MiB 限制按每个网络包计算，回退时全量包也受此限制。
 
 ## 快照复用和回收（0.7）
 
@@ -91,6 +91,16 @@ CLI 和 SDK 任务成功完成后，worker 自动归档本工具新建的 OpenCo
 ## 完整交付、独立验证和集中收取（0.9）
 
 - `delivery: true` 只给 OpenCode 注入明确的完整交付要求：自行实现、运行测试、修复失败、自审并给出简短交付报告；不创建自主代理，不自动授权，不自动提交、合并或推送。`parallel` 每项任务和 `sync` 远程任务保留该参数。
-- `verify` 是调用方提供的 argv 数组，按 `shell=False` 执行，cwd 为任务实际项目目录（隔离任务为工作树），不会在模型进程内运行。默认超时 120 秒、最大 600 秒。丢弃标准输出和错误输出，仅记录状态、退出码、耗时和启动错误。命令参数会保存到任务元数据，请勿传入凭据。证据保存在任务目录 `verification` 并放入 result 的 `verification`，不复制原始事件、推理内容、环境变量或凭据。验证命令本身属于调用方授权的项目任务。
+- `verify` 是调用方提供的 argv 数组，按 `shell=False` 执行，cwd 为任务实际项目目录（隔离任务为工作树），不会在模型进程内运行。默认超时 120 秒、最大 600 秒。默认丢弃标准输出和错误输出，仅记录状态、退出码、耗时和启动错误。命令参数会保存到任务元数据，请勿传入凭据。证据保存在任务目录 `verification` 并放入 result 的 `verification`，不复制原始事件、推理内容、环境变量或凭据。验证命令本身属于调用方授权的项目任务。
 - 模型状态、验证结果和人工审查分开：result 的 `model_status` 表示模型执行结果，`verification.status` 为 passed、failed、timeout、cancelled 或 skipped。验证未通过、超时或取消时任务不会标为 completed；取消或超时终止整个验证进程组。只有模型成功且验证通过（或未要求验证）才归档会话。旧调用不传新增参数时行为兼容。
 - `collect` 复用 result 查询并可混合 local 与白名单 SSH，按任务并行查询，单次等待有界（wait 0 至 25 秒）。每项包含 `state`、`model_completed`、`verified`、`review`、`verification`、`summary`、`error`、`session`、`model` 和可用时 `tokens`：`state` 区分 running、awaiting_review、verification_passed、verification_failed、verification_timeout、verification_cancelled 及模型失败状态；`verified: true` 只表示验证通过，`review: "pending"` 表示仍需人工审查，应用补丁前照常使用 review 或 gather。传上次返回的 `states` 作为 `known` 时只返回变化项。MCP 不支持主动唤醒，collect 只做有界等待和变化检测，需低频再次调用。
+
+## 有限自动修复与同步续做（0.11）
+
+- `delegate` 和 `parallel` 每项支持 `max_repairs`（整数 0 至 2，默认 0）。仅当调用方明确提供可重复执行的 `verify`，且工具自有会话正常结束、验证以非零状态退出时，才在会话内有限续做修复，最多 `max_repairs` 次。超时或异常不重放，仅在允许修复的轮次临时截取最多 16 KiB 输出，脱敏后最多将 2000 字符发送给原会话。脱敏不能保证识别全部敏感信息；不要对不可重复执行的验证启用自动修复。
+- 同步任务续做时调用 `delegate`，传 `sync: true`、原 `host`、原本机 `cwd` 和 `resume`（原任务 id），在尚未清理的隔离工作树中继续。不能传 `session` 或 `retry`；续做返回新任务 id（`sync_mode` 为 resume，`pack_bytes` 为 0），原 id 不能再用于 `gather`，后续须使用新 id。工作树被清理后无法续做。
+
+## 摘要审查与独立复核（0.11）
+
+- `gather` 的 `mode` 支持 `summary`、`files`、`diff`（默认）和 `apply`。先取 `summary` 查看路径、风险和统计（首次拉取还返回各任务的 `verified`，只反映执行时的验证）。用 `mode: "files"` 查看文件和片段索引，再以 `mode: "diff"` 配合 `files` 精确路径和零基 `hunks: [{path, index}]` 复核关键文件，需要时按 `next` 分页读完差异；同组再次调用传上次返回的 `cache_sha256` 读取历史副本（有效期 24 小时，最多 32 项、64 MiB，可能提前淘汰）。需要最新内容时省略缓存标识。`mode: "apply"` 必须传绑定完整摘要的 `apply_sha256`，并重新拉取全部补丁核对；摘要变化、本机 HEAD 变化或受跟踪文件不干净时拒绝应用，应用只写工作目录，不暂存、不提交、不自动合并。
+- 需要独立审查完整差异时，用 `gather` 仅传 `ids`、`reviewer` 和此前摘要 `review_sha256`；`reviewer` 为本机 `local` 或白名单中未参与本轮开发任务的 SSH 主机。它在隔离工作树中启动独立 Flash 任务，返回新任务句柄和 `review_sha256`；用 `result` 或 `collect` 查看结果，由人决定是否应用或合并。隔离工作树中的只读提示不是安全沙箱；补丁变化后 `review_sha256` 不匹配，须重新审查。

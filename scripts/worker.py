@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -14,6 +15,7 @@ from pathlib import Path
 
 import control
 import archive
+import repair
 import verify
 from lifecycle import execute
 from policy import route, usage
@@ -21,6 +23,7 @@ from summary import summarize
 
 os.umask(0o077)
 ROOT = Path.home() / ".local/state/opencode-worker-v2"
+_POPEN = subprocess.Popen
 
 BIN = (
     "/Applications/OpenCode.app/Contents/Resources/opencode-cli"
@@ -61,6 +64,16 @@ TOOLS = [
                 "exclusiveMinimum": 0,
                 "maximum": 600,
                 "description": "Verification timeout in seconds (default 120)",
+            },
+            "max_repairs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 2,
+                "description": "Automatically resume the same session to fix a failed verification, up to 2 rounds (default 0); requires verify",
+            },
+            "resume": {
+                "type": "string",
+                "description": "Sync job ID to resume in its original isolated worktree and session",
             },
         },
         ["cwd", "task"],
@@ -136,11 +149,24 @@ TOOLS.extend(
     [
         (
             "gather",
-            "Combine completed synced jobs locally. Read all pages before applying by SHA256.",
+            "Inspect synced changes, request independent review by review_sha256, or apply a freshly checked full patch.",
             {
                 "ids": {"type": "array", "items": STR, "minItems": 1, "maxItems": 4},
                 "offset": {"type": "integer", "minimum": 0},
                 "apply_sha256": STR,
+                "mode": {"type": "string", "enum": ["summary", "files", "diff", "apply"]},
+                "files": {"type": "array", "items": STR, "minItems": 1},
+                "hunks": {
+                    "type": "array", "minItems": 1,
+                    "items": {
+                        "type": "object", "additionalProperties": False,
+                        "properties": {"path": STR, "index": {"type": "integer", "minimum": 0}},
+                        "required": ["path", "index"],
+                    },
+                },
+                "cache_sha256": STR,
+                "reviewer": {"type": "string", "description": "Independent local or SSH host. Pass only ids, reviewer and review_sha256."},
+                "review_sha256": STR,
             },
             ["ids"],
         ),
@@ -194,6 +220,151 @@ def owns_session(session):
     return False
 
 
+def _git(cwd, *args):
+    env = os.environ.copy()
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    for name in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ):
+        env.pop(name, None)
+    proc = _POPEN(
+        ["git", "-C", str(cwd), *args],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    out, err = proc.communicate()
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+
+def _common_dir(path):
+    result = _git(path, "rev-parse", "--git-common-dir")
+    if result.returncode:
+        raise ValueError("Original worktree is not a Git worktree")
+    raw = os.fsdecode(result.stdout.rstrip(b"\r\n"))
+    if not raw:
+        raise ValueError("Original worktree is not a Git worktree")
+    common = Path(raw)
+    if not common.is_absolute():
+        common = path / common
+    return common.resolve()
+
+
+def resume_target(a):
+    job = a["_resume_job"]
+    if not isinstance(job, str):
+        raise ValueError("Invalid resume job")
+    folder = job_dir(job)
+    meta = json.loads((folder / "meta").read_text())
+    if not isinstance(meta, dict):
+        raise ValueError("Invalid original job")
+    result_path = folder / "result"
+    if not result_path.is_file():
+        raise ValueError("Original job is not finished")
+    try:
+        prior = json.loads(result_path.read_text())
+    except (OSError, ValueError):
+        raise ValueError("Original job is not finished")
+    if (
+        not isinstance(prior, dict)
+        or not isinstance(prior.get("status"), str)
+        or not prior["status"].strip()
+        or prior["status"] in ("running", "busy", "cancelling")
+    ):
+        raise ValueError("Original job is not finished")
+    if not all(isinstance(meta.get(k), str) for k in ("cwd", "worktree", "base")):
+        raise ValueError("Resume requires an isolated job")
+    repo = Path(meta["cwd"])
+    if not repo.is_absolute() or not repo.is_dir():
+        raise ValueError("Original repository is unavailable")
+    worktree = Path(meta["worktree"])
+    if not worktree.is_absolute() or worktree.is_symlink() or not worktree.is_dir():
+        raise ValueError("Original worktree is unavailable")
+    if "cwd" in a:
+        given = a["cwd"]
+        if not isinstance(given, str):
+            raise ValueError("Absolute project directory required")
+        path = Path(given)
+        if not path.is_absolute() or not path.is_dir():
+            raise ValueError("Absolute project directory required")
+        if path.resolve() != repo.resolve():
+            raise ValueError("Resume requires the original repository")
+    base = meta["base"]
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base):
+        raise ValueError("Invalid original baseline")
+    if _common_dir(worktree) != _common_dir(repo):
+        raise ValueError("Original worktree belongs to another repository")
+    for target, message in (
+        (worktree, "Original worktree baseline changed"),
+        (repo, "Original repository baseline changed"),
+    ):
+        head = _git(target, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+        if head.returncode or head.stdout.strip() != base.encode("ascii"):
+            raise ValueError(message)
+    if _git(repo, "cat-file", "-e", base + "^{commit}").returncode:
+        raise ValueError("Original baseline unavailable")
+    session = prior.get("session")
+    if session is None:
+        session = meta.get("session")
+    if session is not None and (
+        not isinstance(session, str)
+        or not re.fullmatch(r"ses_[a-zA-Z0-9_-]+", session)
+    ):
+        raise ValueError("Invalid original session")
+    return {
+        "cwd": meta["cwd"],
+        "worktree": meta["worktree"],
+        "base": base,
+        "session": session,
+    }
+
+
+def summarize_round(folder):
+    with (folder / "events").open(errors="replace") as f:
+        return summarize(f)
+
+
+def round_report(rc, summary):
+    report = dict(summary)
+    ok = rc == 0 and report["finished"] and not report["error"]
+    report.update(status="completed" if ok else "failed", exit=rc)
+    if isinstance(rc, str):
+        report.update(status=rc, exit=None)
+    elif not ok and not report["error"]:
+        report["error"] = "Incomplete CLI output. Inspect local job events."
+    report["model_status"] = report["status"]
+    return report
+
+
+def repair_command(meta, session, task):
+    choice = meta.get("model")
+    if choice not in MODELS:
+        raise ValueError("Unknown model")
+    model = MODELS[choice]
+    backend = meta.get("backend", "cli")
+    if backend == "sdk":
+        return control.sdk_args(model, {"session": session, "task": task})
+    if backend != "cli":
+        raise ValueError("Invalid backend")
+    return [
+        BIN,
+        "run",
+        "--format",
+        "json",
+        "--model",
+        model,
+        "--session",
+        session,
+        task,
+    ]
+
+
 def run(folder):
     meta = {}
     with (folder.parent / (hashlib.sha256(os.getcwdb()).hexdigest() + ".lock")).open(
@@ -213,47 +384,144 @@ def run(folder):
                 if state.get("status") != "success":
                     raise RuntimeError("Session restoration failed")
             rc = execute(args, folder)
-            with (folder / "events").open(errors="replace") as f:
-                report = summarize(f)
-            ok = rc == 0 and report["finished"] and not report["error"]
-            report.update(status="completed" if ok else "failed", exit=rc)
-            if isinstance(rc, str):
-                report.update(status=rc, exit=None)
-            elif not ok and not report["error"]:
-                report["error"] = "Incomplete CLI output. Inspect local job events."
-            report["model_status"] = report["status"]
+            report = round_report(rc, summarize_round(folder))
             if isinstance(meta.get("model"), str):
                 report["model"] = meta["model"]
             configured = meta.get("verify")
             if isinstance(configured, list):
-                if report["status"] == "completed":
-                    # Start a fresh liveness window for the verification phase.
-                    (folder / "verification").touch()
-                    evidence = verify.run(
-                        configured,
-                        meta.get("worktree") or meta["cwd"],
-                        folder,
-                        meta.get("verify_timeout", verify.DEFAULT_TIMEOUT),
-                    )
-                else:
-                    evidence = {
-                        "status": "skipped",
-                        "exit": None,
-                        "duration_ms": 0,
-                    }
-                (folder / "verification").write_text(json.dumps(evidence))
-                report["verification"] = evidence
-                if report["status"] == "completed" and evidence["status"] != "passed":
-                    if evidence["status"] == "timeout":
+                limit = repair.max_repairs(meta.get("max_repairs", 0)) if meta.get("archive_owned") else 0
+                repairs = 0
+                while True:
+                    if report["status"] == "completed":
+                        # Start a fresh liveness window for the verification phase.
+                        os.utime(folder, None)
+                        evidence = verify.run(
+                            configured,
+                            meta.get("worktree") or meta["cwd"],
+                            folder,
+                            meta.get("verify_timeout", verify.DEFAULT_TIMEOUT),
+                            capture=repairs < limit,
+                        )
+                    else:
+                        evidence = {
+                            "status": "skipped",
+                            "exit": None,
+                            "duration_ms": 0,
+                        }
+                    feedback = getattr(evidence, "output", "")
+                    if not isinstance(feedback, str):
+                        feedback = ""
+                    if isinstance(evidence, dict):
+                        if not feedback and isinstance(evidence.get("output"), str):
+                            feedback = evidence["output"]
+                        clean = {
+                            key: value
+                            for key, value in evidence.items()
+                            if key != "output"
+                        }
+                    else:
+                        clean = {"status": "failed", "exit": None, "duration_ms": 0}
+                    (folder / "verification").write_text(json.dumps(clean))
+                    report["verification"] = clean
+                    if report["status"] != "completed" or clean.get("status") == "passed":
+                        break
+                    status = clean.get("status")
+                    if status == "timeout":
                         report["status"] = "timeout"
                         report["exit"] = None
                         report["error"] = report.get("error") or "Verification timed out"
-                    elif evidence["status"] == "cancelled":
+                        break
+                    if status == "cancelled":
                         report["status"] = "cancelled"
                         report["exit"] = None
-                    else:
+                        break
+                    report["status"] = "failed"
+                    report["error"] = report.get("error") or "Verification failed"
+                    exit_code = clean.get("exit")
+                    normal_failure = (
+                        status == "failed"
+                        and isinstance(exit_code, int)
+                        and not isinstance(exit_code, bool)
+                        and exit_code > 0
+                    )
+                    session = report.get("session") or meta.get("session")
+                    can_repair = (
+                        normal_failure
+                        and repairs < limit
+                        and isinstance(session, str)
+                        and bool(re.fullmatch(r"ses_[a-zA-Z0-9_-]+", session))
+                    )
+                    if not can_repair:
+                        break
+                    if (folder / "cancel").exists():
+                        report["status"] = "cancelled"
+                        report["exit"] = None
+                        report["error"] = None
+                        break
+                    repairs += 1
+                    os.utime(folder, None)
+                    try:
+                        prompt = repair.prompt(repairs, limit, exit_code, feedback)
+                        command = repair_command(meta, session, prompt)
+                        events = folder / "events"
+                        if events.is_file():
+                            try:
+                                shutil.copyfile(
+                                    events, folder / f"events.{repairs - 1}"
+                                )
+                            except OSError:
+                                pass
+                        rc = execute(command, folder)
+                        next_report = round_report(rc, summarize_round(folder))
+                    except Exception as exc:  # noqa: BLE001 - stop repairs safely
                         report["status"] = "failed"
-                        report["error"] = report.get("error") or "Verification failed"
+                        report["exit"] = None
+                        report["error"] = type(exc).__name__
+                        report["model_status"] = "failed"
+                        skipped = {
+                            "status": "skipped",
+                            "exit": None,
+                            "duration_ms": 0,
+                        }
+                        (folder / "verification").write_text(json.dumps(skipped))
+                        report["verification"] = skipped
+                        break
+                    report["tokens"] = repair.add_tokens(
+                        report.get("tokens"), next_report.get("tokens")
+                    )
+                    value = next_report.get("tools")
+                    if isinstance(value, int) and not isinstance(value, bool):
+                        current = report.get("tools", 0)
+                        if isinstance(current, int) and not isinstance(current, bool):
+                            report["tools"] = current + value
+                    if next_report.get("status") != "completed":
+                        if isinstance(next_report.get("session"), str):
+                            report["session"] = next_report["session"]
+                        report["status"] = next_report["status"]
+                        report["exit"] = next_report["exit"]
+                        report["error"] = next_report.get("error")
+                        report["model_status"] = next_report["model_status"]
+                        skipped = {
+                            "status": "skipped",
+                            "exit": None,
+                            "duration_ms": 0,
+                        }
+                        (folder / "verification").write_text(json.dumps(skipped))
+                        report["verification"] = skipped
+                        break
+                    if isinstance(next_report.get("text"), str):
+                        report["text"] = next_report["text"]
+                    if isinstance(next_report.get("session"), str):
+                        report["session"] = next_report["session"]
+                    report["finished"] = next_report.get("finished", report.get("finished"))
+                    report.update(
+                        status="completed",
+                        exit=0,
+                        error=None,
+                        model_status="completed",
+                    )
+                if "max_repairs" in meta:
+                    report["repairs"] = repairs
         except Exception as exc:  # noqa: BLE001 - isolate job and RPC failures
             report = {"status": "failed", "error": type(exc).__name__}
         # Persist execution outcome before session maintenance.
@@ -271,7 +539,7 @@ def call(name, a):
 
 def local_call(name, a):
     if name == "_export":
-        return control.sync_jobs.export(job_dir(a["id"]))
+        return control.sync_jobs.export(job_dir(a["id"]), a.get("evidence", False))
     if name == "review":
         return control.review(job_dir(a["id"]), a)
     if name == "usage":
@@ -282,10 +550,23 @@ def local_call(name, a):
         ).splitlines()
         return {k: v for k, v in MODELS.items() if v in visible}
     if name == "delegate":
-        cwd = Path(a["cwd"])
-        if not cwd.is_absolute() or not cwd.is_dir():
-            raise ValueError("Absolute project directory required")
-        cwd = cwd.resolve()
+        resume = None
+        if "_resume_job" in a:
+            if "retry" in a or "session" in a:
+                raise ValueError("Resume derives the session from the original job")
+            if "resume" in a and a["resume"] != a["_resume_job"]:
+                raise ValueError("Conflicting resume jobs")
+            if "worktree" in a or "base" in a:
+                raise ValueError("Resume derives the worktree from the original job")
+            resume = resume_target(a)
+            cwd = Path(resume["cwd"])
+        else:
+            if "resume" in a:
+                raise ValueError("Resume requires sync forwarding")
+            cwd = Path(a["cwd"])
+            if not cwd.is_absolute() or not cwd.is_dir():
+                raise ValueError("Absolute project directory required")
+            cwd = cwd.resolve()
         task = a["task"]
         if (
             not isinstance(task, str)
@@ -300,34 +581,51 @@ def local_call(name, a):
         if "verify_timeout" in a and command is None:
             raise ValueError("verify_timeout requires verify")
         timeout = verify.timeout(a.get("verify_timeout")) if command else None
+        if "max_repairs" in a:
+            if command is None:
+                raise ValueError("max_repairs requires verify")
+            max_repairs = repair.max_repairs(a["max_repairs"])
+        else:
+            max_repairs = repair.DEFAULT_MAX_REPAIRS
         requested = a.get("model", "auto")
         choice = route(task, requested)
         failures = 0
         extra = {}
-        if a.get("isolate") and ("retry" in a or "session" in a):
-            raise ValueError("New worktree requires a fresh session")
-        if "retry" in a:
-            if "session" in a:
-                raise ValueError("Use either retry or session")
-            prev = job_dir(a["retry"])
-            meta = json.loads((prev / "meta").read_text())
-            prior = call("result", {"id": prev.name, "wait": 0})
-            if meta["cwd"] != str(cwd) or prior["status"] not in (
-                "failed",
-                "timeout",
-                "interrupted",
-            ):
-                raise ValueError("Retry requires a failed job in this project")
-            if "worktree" in meta:
-                raise ValueError(
-                    "Inspect isolated changes and start a fresh isolated job"
-                )
-            failures = meta.get("failures", 0) + 1
-            if prior.get("session") and prior["status"] == "failed":
-                a = dict(a, session=prior["session"])
         if delivery:
             task = DELIVERY_PREFIX + task
-        launch = dict(a, task=task)
+        if resume is not None:
+            extra = {"worktree": resume["worktree"], "base": resume["base"]}
+            cleaned = {
+                k: v
+                for k, v in a.items()
+                if k not in ("_resume_job", "resume", "isolate")
+            }
+            if resume["session"]:
+                cleaned["session"] = resume["session"]
+            launch = dict(cleaned, task=task)
+        else:
+            if a.get("isolate") and ("retry" in a or "session" in a):
+                raise ValueError("New worktree requires a fresh session")
+            if "retry" in a:
+                if "session" in a:
+                    raise ValueError("Use either retry or session")
+                prev = job_dir(a["retry"])
+                meta = json.loads((prev / "meta").read_text())
+                prior = call("result", {"id": prev.name, "wait": 0})
+                if meta["cwd"] != str(cwd) or prior["status"] not in (
+                    "failed",
+                    "timeout",
+                    "interrupted",
+                ):
+                    raise ValueError("Retry requires a failed job in this project")
+                if "worktree" in meta:
+                    raise ValueError(
+                        "Inspect isolated changes and start a fresh isolated job"
+                    )
+                failures = meta.get("failures", 0) + 1
+                if prior.get("session") and prior["status"] == "failed":
+                    a = dict(a, session=prior["session"])
+            launch = dict(a, task=task)
         model = MODELS[choice]
         args = [BIN, "run", "--format", "json", "--model", model]
         if "session" in launch:
@@ -344,6 +642,10 @@ def local_call(name, a):
         folder.mkdir(parents=True)
         if launch.get("isolate"):
             extra = control.checkout(folder, cwd)
+            if "_review_patch" in launch:
+                import peer
+                peer.prepare(extra["worktree"], launch["_review_patch"])
+                extra["peer_review"] = True
         recorded = {
             **extra,
             "archive_owned": owns_session(launch.get("session")),
@@ -355,7 +657,11 @@ def local_call(name, a):
             "failures": failures,
         }
         if command is not None:
-            recorded.update(verify=command, verify_timeout=timeout)
+            recorded.update(
+                verify=command,
+                verify_timeout=timeout,
+                max_repairs=max_repairs,
+            )
         if delivery:
             recorded["delivery"] = True
         (folder / "meta").write_text(json.dumps(recorded))
@@ -402,7 +708,7 @@ def serve():
                 res = {
                     "protocolVersion": p["protocolVersion"],
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "opencode-worker", "version": "0.9.0"},
+                    "serverInfo": {"name": "opencode-worker", "version": "0.11.0"},
                 }
             elif method == "tools/list":
                 res = {

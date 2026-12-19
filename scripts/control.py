@@ -26,14 +26,23 @@ def configure():
 def rpc(name, args, local):
     args = dict(args)
     host = args.pop("host", "local")
-    if name.startswith("_"):
+    if name.startswith("_") or any(k.startswith("_") for k in args):
         raise ValueError("Internal RPC only")
     if name == "gather":
+        if "reviewer" in args:
+            import peer
+            if set(args) != {"ids", "reviewer", "review_sha256"}:
+                raise ValueError("Review requires only ids, reviewer and review_sha256")
+            return peer.submit(args["ids"], args["reviewer"], args["review_sha256"], local)
+        if "review_sha256" in args:
+            raise ValueError("Missing reviewer")
         return sync_jobs.gather(args)
     if name == "delegate":
         sync = args.pop("sync", False)
         if not isinstance(sync, bool):
             raise ValueError("sync must be boolean")
+        if "resume" in args and not sync:
+            raise ValueError("Resume requires sync")
         if sync:
             return sync_jobs.submit(host, args)
     if name == "hosts":
@@ -102,6 +111,8 @@ def checkout(folder, cwd):
 
 def review(folder, args):
     meta = json.loads((folder / "meta").read_text())
+    if meta.get("peer_review") and "apply_sha256" in args:
+        raise ValueError("Review copies cannot be applied")
     if "worktree" not in meta or not (folder / "result").is_file():
         raise ValueError("Requires a finished isolated job")
     path = Path(meta["worktree"])
