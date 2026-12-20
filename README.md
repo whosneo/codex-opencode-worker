@@ -128,3 +128,23 @@ CLI 和 SDK 任务成功完成后，worker 自动归档本工具新建的 OpenCo
 - 恢复前先检查部分写入及任务是否仍在执行。普通本机隔离任务用 `delegate` 传原 `cwd`、`resume` 和新的 `task`。跨机同步任务还需原 `host` 和 `sync: true`，非隔离失败任务使用 `retry`。不自动重放原任务。独立审查和集成任务需要重新发起相应流程。
 
 `usage` 保留按模型统计 Token 的原接口。传 `{"mcp":true}` 查询本机当天各工具的调用次数、错误次数、JSON-RPC 响应字节数（含换行）及 `gather`、`review` 返回的差异正文 UTF-8 字节数。可指定 `day` 或 `host`，不支持按项目拆分。统计按接收 MCP 请求的服务计数，内部 SSH 转发不重复计数。当前查询本身在响应后才计入；仅从升级后开始记录，保留 30 天。计数文件不保存请求或响应正文。这些指标不等于 Codex 额度或账单。
+
+## 部署维护
+
+使用 `scripts/deploy.py` 预览和更新现有部署。主机来自已有的 `hosts` 配置，也支持 `local`。默认只输出计划，显式传 `--apply` 后先检查所有目标，再逐机更新并验证。
+
+```sh
+# BASE_COMMIT 是目标当前已部署版本对应的本地提交
+python3 -B scripts/deploy.py --host "$HOST_A" --host "$HOST_B" --base "$BASE_COMMIT"
+python3 -B scripts/deploy.py --host "$HOST_A" --host "$HOST_B" --base "$BASE_COMMIT" --apply
+# 验收尚未提交的源码，目标基线默认为 HEAD
+python3 -B scripts/deploy.py --host "$HOST_A" --working-tree --apply
+```
+
+`--source` 默认当前脚本所在仓库，`--target` 默认 `~/Projects/codex-opencode-worker`，目标目录必须已存在。源码默认取干净仓库的 HEAD，`--base` 只指定目标的旧版本。`--working-tree` 显式选择当前文件，包含非 ignored 的未跟踪文件，跳过部分常见日志和凭据文件名。文件名过滤无法识别所有敏感内容，部署前应检查这些文件，运行期间暂停源码编辑。
+
+工具核对目标文件内容与 Git 可执行位，发现不符合基线或新版本的改动时停止。更新现有文件保留其读写权限，例如 `0600` 不会被放宽为 `0644`；回滚恢复原始权限。更新前保存备份，仅替换或删除源码清单覆盖的文件，保留无关文件、依赖、配置和 Git 元数据。验证失败时恢复当前主机本次触及的文件并保留备份，此前已成功的主机保持更新后的版本。备份不自动清理。若回滚时发现用户新改动，会保留该改动并报告 `rolled_back: false`；请求超时则目标结果不确定，应先检查目标与备份再决定是否重试。
+
+`--verify` 可重复传 JSON 参数数组，例如 `--verify '["python3","-B","scripts/smoke.py"]'`。默认运行该 smoke 检查，验证命令应经过审阅且可重复执行。返回结果包含验证退出状态，不包含原始日志。
+
+源码仅支持普通文件，大小上限 32 MiB，并拒绝大小写或 Unicode 规范化后冲突的路径。验证命令最多 16 条，每条最多 120 秒。工具不安装依赖，也不重启已有 MCP 进程。更新依赖时需另行安装，已有 stdio MCP 进程重启后加载新版本。部署期间暂停新任务提交，避免与运行中的任务或文件修改冲突。

@@ -1,6 +1,6 @@
 {
   "name": "opencode-worker",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "Use OpenCode as Codex's persistent implementation executor with guarded runs and post-run gap checks.",
   "author": {
     "name": "Cristian",
